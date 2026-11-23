@@ -165,44 +165,32 @@ Arcane project: <http://192.168.0.112:3552/projects/3cbda62d-d53b-4bf7-bd19-36aa
 Access is gated by Umbrel authentication; the owner can provide an authenticated
 browser session. Do not record credentials here.
 
-GitHub Actions publishes `scottlewis193/watchhouse` images; publication does not
-update the Arcane deployment automatically.
+### Release and rollback
 
-The Arcane Compose configuration pins Watchhouse to a `sha-<full-commit-sha>`
-image tag with `pull_policy: missing`. Pulling `latest` or redeploying without
-changing that pin does not deploy a newer commit. To update, change only the
-Watchhouse `image:` tag in **Configuration**, save, then **Redeploy**. Preserve
-the VPN configuration and data volumes. Confirm the running image and the public
-`/_app/version.json` build version afterward; an "Up to Date" badge for a pinned
-tag does not mean it is the newest commit.
+[Arcane Git Sync](https://getarcane.app/docs/docker/git-sync#pull-from-git) pulls
+[`deploy/watchhouse.compose.yaml`](https://github.com/scottlewis193/watchhouse/blob/deploy/watchhouse/deploy/watchhouse.compose.yaml)
+from the `deploy/watchhouse` branch. The `watchhouse-deploy` sync checks every
+minute and redeploys the existing project when the manifest changes. No browser
+relay or inbound webhook is needed for a normal release.
 
-If redeployment leaves the old container running, inspect **Activity Center**
-for the actual result. Docker Hub's unauthenticated pull rate limit can block a
-new image even after the Compose tag is saved. Arcane supports importing a Docker
-image archive through **Images → More actions → Upload Image**.
-Importing the required tagged image locally lets redeployment proceed using that
-image when registry pulls are rate-limited.
+1. Push the application commit to `main` and wait for **Publish Docker image**
+   to publish `scottlewis193/watchhouse:sha-<full-commit-sha>`.
+2. Change only `services.watchhouse.image` on `deploy/watchhouse`, then commit
+   and push that branch. Do not merge the deployment branch into `main` or switch
+   the image to `latest`. The source branch alone does not deploy.
+3. Verify the running image in Arcane (when available) and confirm
+   <https://wh.hades.ws/_app/version.json> serves the new build. To roll back,
+   restore the previous known-good tag on the deployment branch and verify again.
 
-### Deploy without the browser relay (proposed)
+Watchhouse's VPN bind path and other host-specific settings live in the
+project's local `.env`, not in Git. Preserve the project name, VPN settings,
+and volumes. Treat write access to the deployment branch as deployment access.
 
-Use [Arcane Git Sync in Pull mode](https://getarcane.app/docs/docker/git-sync#pull-from-git)
-against a dedicated deployment branch. This is not configured yet. Umbrel
-also gates Arcane's API on the current LAN URL, so an Arcane API key alone
-has not been verified as a substitute for the browser session.
-
-1. One-time setup: use an authenticated Arcane session to copy and sanitize the
-   **live project's** Compose file. Keep VPN credentials and other secrets local
-   to Arcane, and preserve the existing project name, mounts, and volumes.
-   Put the sanitized manifest on a deployment-only branch with restricted write
-   access, initially pinned to the currently running image.
-2. In **Git Syncs**, add a **Pull** sync linked to the **existing** Watchhouse
-   project. Select that branch and manifest, enable **Auto Sync** and
-   **Redeploy After Sync**, and verify the first sync preserves the running
-   image and configuration. No inbound webhook or public Arcane endpoint is needed.
-3. For each release, wait for the exact `sha-<full-commit-sha>` image to be
-   published before updating the pin on the deployment branch. Confirm Arcane
-   runs that image and the public `/_app/version.json` changes. To roll back,
-   revert the pin to the previous known-good tag and verify again.
+If the live version stays unchanged, inspect Arcane's **Activity Center**.
+An “Up to Date” badge for a pinned image does not prove the new image is running.
+Docker Hub's unauthenticated pull limit can block a deploy; if needed, import
+the exact tagged image via **Images → More actions → Upload Image**, then
+redeploy the project using the synced pin.
 
 ## Run the image
 
