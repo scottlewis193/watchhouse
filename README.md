@@ -183,6 +183,27 @@ image archive through **Images → More actions → Upload Image**.
 Importing the required tagged image locally lets redeployment proceed using that
 image when registry pulls are rate-limited.
 
+### Deploy without the browser relay (proposed)
+
+Use [Arcane Git Sync in Pull mode](https://getarcane.app/docs/docker/git-sync#pull-from-git)
+against a dedicated deployment branch. This is not configured yet. Umbrel
+also gates Arcane's API on the current LAN URL, so an Arcane API key alone
+has not been verified as a substitute for the browser session.
+
+1. One-time setup: use an authenticated Arcane session to copy and sanitize the
+   **live project's** Compose file. Keep VPN credentials and other secrets local
+   to Arcane, and preserve the existing project name, mounts, and volumes.
+   Put the sanitized manifest on a deployment-only branch with restricted write
+   access, initially pinned to the currently running image.
+2. In **Git Syncs**, add a **Pull** sync linked to the **existing** Watchhouse
+   project. Select that branch and manifest, enable **Auto Sync** and
+   **Redeploy After Sync**, and verify the first sync preserves the running
+   image and configuration. No inbound webhook or public Arcane endpoint is needed.
+3. For each release, wait for the exact `sha-<full-commit-sha>` image to be
+   published before updating the pin on the deployment branch. Confirm Arcane
+   runs that image and the public `/_app/version.json` changes. To roll back,
+   revert the pin to the previous known-good tag and verify again.
+
 ## Run the image
 
 Replace `<username>` with your Docker Hub username:
