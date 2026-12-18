@@ -39,23 +39,17 @@ services:
         restart: true
     devices:
       - /dev/dri:/dev/dri
-      - /dev/nvidia0:/dev/nvidia0
-      - /dev/nvidiactl:/dev/nvidiactl
-      - /dev/nvidia-uvm:/dev/nvidia-uvm
-      - /dev/nvidia-uvm-tools:/dev/nvidia-uvm-tools
     environment:
       NODE_ENV: production
       HOST: 0.0.0.0
       PORT: "3000"
       ORIGIN: ${WATCHHOUSE_HOST_ORIGIN:?Set WATCHHOUSE_HOST_ORIGIN in Arcane}
-      LD_LIBRARY_PATH: /usr/local/nvidia/lib64
       WATCHHOUSE_BUNDLED_INDEXER: "true"
       WATCHHOUSE_PUBLIC_INDEXERS: limetorrents,thepiratebay
     labels:
       com.centurylinklabs.watchtower.enable: "false"
     volumes:
       - watchhouse-data:/app/data
-      - ${WATCHHOUSE_HOST_NVIDIA_LIBS:?Set WATCHHOUSE_HOST_NVIDIA_LIBS in Arcane}:/usr/local/nvidia/lib64:ro
 
 volumes:
   gluetun-data:
