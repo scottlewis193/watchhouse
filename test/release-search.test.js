@@ -39,6 +39,32 @@ test('a sparse movie endpoint does not hide better releases available through ge
   }
 });
 
+test('movie search merges dated and title-only results even when both return releases', async () => {
+  const movie = { type: 'movie', title: 'The Secret Life of Pets', year: '2016' };
+  const cam = ['cam', 'The.Secret.Life.of.Pets.2016.720p.HDTS.x264-GROUP'];
+  const otherCam = ['other-cam', 'The.Secret.Life.of.Pets.2016.720p.HDCAM.x264-OTHER'];
+  const disc = ['disc', 'The.Secret.Life.of.Pets.2016.1080p.BluRay.x264-GROUP'];
+  const web = ['web', 'The.Secret.Life.of.Pets.1080p.WEB-DL.H264-GROUP'];
+  const sequel = ['sequel', 'The.Secret.Life.of.Pets.2.2019.1080p.BluRay.x264-GROUP'];
+  const differentYear = ['different-year', 'The.Secret.Life.of.Pets.EXTENDED.2024.1080p.BluRay.x264-GROUP'];
+
+  for (const manualReleaseSelection of [false, true]) {
+    for (const titleOnlyFails of [false, true]) {
+      const releases = await findReleases({ ...settings, manualReleaseSelection }, movie, true, {
+        request: async url => {
+          const dated = url.searchParams.get('q').endsWith(' 2016');
+          if (!dated && titleOnlyFails) return new Response(null, { status: 503 });
+          const entries = dated ? [cam, otherCam] : [cam, disc, web, sequel, differentYear];
+          return new Response(`<rss>${entries.map(([id, title]) =>
+            `<item><title>${title}</title><enclosure url="https://indexer.example/nzb/${id}" /></item>`).join('')}</rss>`);
+        }
+      });
+      const expected = titleOnlyFails ? [cam, otherCam] : [disc, web, cam, otherCam];
+      assert.deepEqual(releases.map(release => release.title).sort(), expected.map(([, title]) => title).sort());
+    }
+  }
+});
+
 test('episode search rejects a different series year without confusing episode air years', async () => {
   const titles = [
     'The.Office.2001.S03E01.Christmas.Special.Part.1.1080p.H264',
@@ -326,8 +352,11 @@ test('searches catalogue alternative titles and accepts their release names', as
   });
   assert.deepEqual(queried, [
     ['movie', 'The Original Title 2024'],
+    ['movie', 'The Original Title'],
     ['search', 'The Original Title 2024'],
-    ['movie', 'The International Title 2024']
+    ['search', 'The Original Title'],
+    ['movie', 'The International Title 2024'],
+    ['movie', 'The International Title']
   ]);
   assert.deepEqual(releases.map(release => release.title), ['The.International.Title.2024.1080p.WEB-DL']);
 });

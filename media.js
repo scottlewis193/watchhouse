@@ -98,14 +98,19 @@ export function releaseTitleMatches(release, media) {
   const actual = titleTokens(episodic
     ? title.split(/\b(?:s\d{1,2}[ ._-]*e\d{1,3}|\d{1,2}x\d{1,3})\b/i)[0]
     : title);
-  const seriesYear = episodic && /^(?:19|20)\d{2}$/.test(String(media.year)) ? String(media.year) : null;
+  const year = /^(?:19|20)\d{2}$/.test(String(media?.year)) ? String(media.year) : null;
   return expectedTitles.some(expected => {
     if (!expected.every((token, index) => actual[index] === token)) return false;
     const suffixTokens = actual.slice(expected.length);
     // A year before the episode tag identifies the series; years after it may
     // instead identify the episode's air date.
-    if (seriesYear && suffixTokens.some(token => /^(?:19|20)\d{2}$/.test(token) && token !== seriesYear)) return false;
+    if (episodic && year && suffixTokens.some(token => /^(?:19|20)\d{2}$/.test(token) && token !== year)) return false;
     const suffix = suffixTokens.join(' ');
+    if (!episodic && year) {
+      // Only a year before technical metadata identifies the film.
+      const releaseYear = suffix.match(/^(?:(?:remastered|extended|unrated|uncut|directors cut|theatrical|criterion|imax) )*((?:19|20)\d{2})(?: |$)/)?.[1];
+      if (releaseYear && releaseYear !== year) return false;
+    }
     // A longer title is a different work, not a match for its shorter prefix.
     if (suffix && !/^(?:(?:19|20)\d{2}|(?:480|576|720|1080|2160)[pi]|4k|uhd|blu ?ray|b[dr]rip|web(?: ?dl| ?rip)?|h ?26[45]|x26[45]|hevc|avc|av1|dvd(?:rip)?|remux|remastered|extended|unrated|uncut|directors cut|theatrical|criterion|imax|proper|repack|internal|eng(?:lish)?|multi|dual|mkv|mp4|m4v|avi|mov|m2?ts|webm)(?: |$)/.test(suffix)) return false;
     return !/\b(?:special features|bonus|extras|featurettes?|making of|sample|trailer)\b/.test(suffix);

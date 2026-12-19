@@ -1930,10 +1930,12 @@ export async function catalogueAlternativeTitles(settings, media, { request = tm
 }
 export async function findReleases(settings, media, includeYear = true, { request = fetch, alternativeTitles = catalogueAlternativeTitles, allowUnverifiedAnimeAudio = false } = {}) {
   const episodic = media.type === 'tv' && media.season && media.episode;
-  const searchTitle = async (title, mode) => {
+  // Some indexers return an incomplete set when the movie year is in the query.
+  const queryYears = media.type === 'movie' && includeYear && media.year ? [media.year, ''] : [''];
+  const searchTitle = async (title, mode, year) => {
     const endpoint = indexerEndpoint(settings.indexerUrl);
     endpoint.searchParams.set('t', mode);
-    endpoint.searchParams.set('q', episodic && (mode === 'search' || !includeYear) ? `${title} ${episodeTag(media)}` : `${title} ${media.type === 'movie' && includeYear ? media.year || '' : ''}`.trim());
+    endpoint.searchParams.set('q', episodic && (mode === 'search' || !includeYear) ? `${title} ${episodeTag(media)}` : year ? `${title} ${year}` : title);
     if (episodic && mode === 'tvsearch' && includeYear) { endpoint.searchParams.set('season', media.season); endpoint.searchParams.set('ep', media.episode); }
     endpoint.searchParams.set('apikey', settings.indexerKey); endpoint.searchParams.set('limit', '100');
     const releases = new Map();
@@ -1962,7 +1964,7 @@ export async function findReleases(settings, media, includeYear = true, { reques
     return [...releases.values()];
   };
   const search = async (titles, mode) => {
-    const attempts = await Promise.allSettled(titles.map(title => searchTitle(title, mode)));
+    const attempts = await Promise.allSettled(titles.flatMap(title => queryYears.map(year => searchTitle(title, mode, year))));
     const successful = attempts.filter(attempt => attempt.status === 'fulfilled');
     if (!successful.length) throw attempts[0].reason;
     return successful.flatMap(attempt => attempt.value);
@@ -2359,13 +2361,10 @@ export async function preparePlayback(job, settings, { search = findReleases, lo
       delete job.archives; delete job.file; delete job.preparedSession;
       await persistence.deletePlan(job.media).catch(() => {});
     }
-    const searchCandidates = includeYear => search === findReleases
-      ? search(settings, job.media, includeYear, { allowUnverifiedAnimeAudio: true })
-      : search(settings, job.media, includeYear);
-    setJob(job, 'selecting', 'Finding the best available release…', 5); let releases = job.manualRelease ? [job.manualRelease] : await searchCandidates(true);
-    // Episode search already exhausts tagged queries and catalogue aliases.
-    // Only a movie's year changes the queries in a second search pass.
-    if (!job.manualRelease && !releases.length && job.media.type === 'movie' && job.media.year) releases = await searchCandidates(false);
+    const searchCandidates = () => search === findReleases
+      ? search(settings, job.media, true, { allowUnverifiedAnimeAudio: true })
+      : search(settings, job.media, true);
+    setJob(job, 'selecting', 'Finding the best available release…', 5); let releases = job.manualRelease ? [job.manualRelease] : await searchCandidates();
     releases = releases.filter(release => releaseDynamicRange(release) === 'sdr');
     if (automaticForeground && providerHints) releases = providerHints.order(releases, equivalentPreference);
     if (!releases.length) {
@@ -3039,7 +3038,7 @@ export async function handleRequest(req, res) {
       if (media.type === 'tv' && (!Number.isInteger(media.season) || !Number.isInteger(media.episode))) return json(res, 400, { error: 'Select a season and episode first.' });
       const settings = await readSettings(); if (!settings.indexerUrl || !settings.indexerKey) return json(res, 400, { error: 'Complete the indexer settings first.' });
       const manualSearch = { ...settings, manualReleaseSelection: true };
-      let releases = await findReleases(manualSearch, media, true, { allowUnverifiedAnimeAudio: true }); if (!releases.length && (media.year || media.episode)) releases = await findReleases(manualSearch, media, false, { allowUnverifiedAnimeAudio: true });
+      const releases = await findReleases(manualSearch, media, true, { allowUnverifiedAnimeAudio: true });
       const expires = Date.now() + 20 * 60 * 1000;
       const choices = releases.slice(0, 20).map(release => { const id = randomUUID(); manualReleases.set(id, { release, media, expires }); return { id, title: release.title, size: formatSize(release.size), quality: releaseQuality(release, media), category: release.category, published: release.published, readiness: releaseReadiness(release), audioStatus: englishAudioRelease(release) && /\b(?:eng|english|dual(?: audio)?)\b/i.test(release.title.replace(/[._-]+/g, ' ')) ? 'english' : 'unverified' }; });
       return json(res, 200, { releases: choices });

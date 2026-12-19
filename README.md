@@ -30,6 +30,8 @@ catalogue aliases, before quality ranking. Episode names and uploader-group name
 cannot satisfy a title match; sequels and labelled bonus features are excluded
 when requesting the main film. Bracketed uploader prefixes, punctuation, numeric
 titles and standard edition labels remain supported.
+Usenet movie search combines results from queries with and without the release
+year so an incomplete indexer response does not hide matching releases.
 Selections cached before these identity checks are reselected once on upgrade.
 Their records and completed offline downloads are not deleted.
 
