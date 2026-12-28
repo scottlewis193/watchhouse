@@ -12,6 +12,8 @@ export const playbackScope = settings => digest(JSON.stringify([
   audioFallback(settings), Boolean(settings.repairVideoTimeline), Boolean(settings.frameInterpolation), settings.torrentIndexerUrl, settings.torrentIndexerKey
 ]));
 export const playbackRetention = settings => Math.min(168, Math.max(1, Number(settings.cacheRetentionHours) || 24)) * 3600000;
+const releaseArchiveMedia = media => digest(offlineMediaKey(media));
+const releaseArchivePrefix = (media, settings) => `release-archive:${releaseArchiveMedia(media)}:${playbackScope(settings)}:`;
 const sourceIds = new WeakMap();
 export function playbackSourceKey(file, settings) {
   const scope = playbackScope(settings);
@@ -240,6 +242,25 @@ export function createPlaybackPersistence(root, { maximumBytes = 512 * 1024 * 10
       for (const key of records.keys()) if (key.startsWith(prefix)) records.delete(key);
       await flush();
     },
+    async getReleaseArchives(media, settings) {
+      await initialize();
+      const prefix = releaseArchivePrefix(media, settings), time = now(), ttl = playbackRetention(settings);
+      const kinds = new Map();
+      for (const [key, { value }] of records) {
+        if (key.startsWith(prefix) && Math.min(value.expires, value.at + ttl) > time
+          && ['archive', 'download'].includes(value.kind)) kinds.set(value.releaseKey, value.kind);
+      }
+      return kinds;
+    },
+    async setReleaseArchive(media, settings, releaseKey, kind) {
+      await initialize();
+      const key = releaseArchivePrefix(media, settings) + digest(releaseKey);
+      const at = now(), ttl = playbackRetention(settings), expires = at + ttl, previous = records.get(key)?.value;
+      if (previous?.kind === kind && Math.min(previous.expires, previous.at + ttl) > at) return;
+      records.set(key, { value: { releaseKey, kind, at, expires } });
+      trimArchiveRecords('release-archive:');
+      await flush();
+    },
     async getPlan(media, settings) {
       const key = `plan:${offlineMediaKey(media)}:${playbackScope(settings)}`;
       await initialize();
@@ -292,8 +313,10 @@ export function createPlaybackPersistence(root, { maximumBytes = 512 * 1024 * 10
       const prefix = `plan:${offlineMediaKey(media)}:`;
       const sources = [];
       let removed = 0;
+      const archiveMedia = releaseArchiveMedia(media), releasePrefix = `release-archive:${archiveMedia}:`;
       for (const [key, entry] of records) {
-        if ((key.startsWith('archive-layout:') || key.startsWith('archive-probe:')) && entry.value.media === digest(offlineMediaKey(media))) records.delete(key);
+        if (key.startsWith(releasePrefix)
+          || (key.startsWith('archive-layout:') || key.startsWith('archive-probe:')) && entry.value.media === archiveMedia) records.delete(key);
       }
       for (const [key, entry] of [...records]) {
         if (!key.startsWith(prefix)) continue;

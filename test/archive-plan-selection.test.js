@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { preparePlayback, createPlaybackPlanCache } from '../src/lib/server/streamer.js';
+import { preparePlayback, createPlaybackPlanCache, findReleases } from '../src/lib/server/streamer.js';
 import { createPlaybackPersistence } from '../src/lib/server/playback-persistence.js';
 
 const media = { type: 'movie', id: 1, title: 'Film', year: '2024' };
@@ -80,6 +80,80 @@ for (const isArchive of [false, true]) test(`validated Usenet ${isArchive ? 'arc
     finishWrite();
     await preparation;
   }
+});
+
+test('fresh playback ranks a previously inspected archive behind a playable standalone release without opening it', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'known-archive-ranking-'));
+  const archiveRelease = { title: 'Film.2024.2160p.BluRay.x264', nzbUrl: 'https://fixture.invalid/nzb/archive' };
+  const standalone = { title: 'Film.2024.1080p.WEB-DL.x264', nzbUrl: 'https://fixture.invalid/nzb/video' };
+  const sourceSettings = { ...settings, indexerUrl: 'https://fixture.invalid' };
+  const calls = [];
+  let writing;
+  const prepare = async (job, persistence) => preparePlayback(job, sourceSettings, {
+    persistence, plans: createPlaybackPlanCache(), archivePlans: { get() { return null; } }, hints: null, health,
+    search: (settings, media, includeYear, options) => findReleases(settings, media, includeYear, {
+      ...options,
+      request: async () => ({ ok: true, text: async () => `<rss>${[archiveRelease, standalone].map(item =>
+        `<item><title>${item.title}</title><enclosure url="${item.nzbUrl}" /></item>`).join('')}</rss>` })
+    }),
+    load: async release => {
+      calls.push(release.title);
+      const file = release.title === archiveRelease.title ? 'film.part1.rar' : 'film.mkv';
+      return `<nzb><file subject="${file}"><segments><segment bytes="1000" number="1">opening@fixture</segment></segments></file></nzb>`;
+    },
+    check: async () => Buffer.from('opening'),
+    progressive: async candidate => {
+      assert.ok(candidate.manualRelease, 'The second play must not open the known archive');
+      Object.assign(candidate, { archiveSource: source(), file: { subject: 'film.mkv' }, strategy: 'remux', mode: 'direct' });
+      return true;
+    },
+    preflight: async () => ({ close: async () => {} })
+  });
+  try {
+    const persistence = createPlaybackPersistence(root);
+    await prepare({ id: 'learn', media, manualRelease: archiveRelease }, {
+      ...persistence, setReleaseArchive: (...args) => writing = persistence.setReleaseArchive(...args)
+    });
+    await writing;
+    assert.deepEqual(calls.splice(0), [archiveRelease.title]);
+    const job = { id: 'rank', media };
+    await prepare(job, { ...createPlaybackPersistence(root), setPlan: async () => {} });
+    assert.equal(job.release, standalone.title);
+    assert.deepEqual(calls, [standalone.title]);
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test('a saved upscale is reconsidered at the beginning but still reused for resume', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'saved-upscale-ranking-'));
+  const upscale = 'Film.2024.2160p.AI.Upscale.x264';
+  const standalone = 'Film.2024.1080p.WEB-DL.x264';
+  try {
+    const persistence = createPlaybackPersistence(root);
+    await persistence.setPlan(media, settings, { archives, release: upscale, strategy: 'remux' });
+    const calls = [];
+    for (const selectionStart of [0, 30]) {
+      const job = { id: `upscale-${selectionStart}`, media, selectionStart };
+      await preparePlayback(job, settings, {
+        persistence: { ...persistence, setPlan: async () => {} }, plans: createPlaybackPlanCache(),
+        archivePlans: { get() { return null; } }, health, hints: null,
+        search: async (_settings, _media, _year, { knownArchive }) => {
+          calls.push('search');
+          assert.equal(knownArchive({ title: upscale }), 'archive');
+          return [{ title: standalone }];
+        },
+        load: async () => '<nzb><file subject="film.mkv"><segments><segment bytes="1000" number="1">video@fixture</segment></segments></file></nzb>',
+        check: async () => Buffer.from('opening'),
+        progressive: async candidate => {
+          calls.push('open archive');
+          Object.assign(candidate, { archiveSource: source(), file: { subject: 'film.mkv' }, strategy: 'remux', mode: 'direct' });
+          return true;
+        },
+        preflight: async () => ({ close: async () => {} })
+      });
+      assert.equal(job.release, selectionStart ? upscale : standalone);
+    }
+    assert.deepEqual(calls, ['search', 'open archive']);
+  } finally { await rm(root, { recursive: true, force: true }); }
 });
 
 test('a validated fallback archive survives restart for resume without another release search', async () => {

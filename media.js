@@ -241,17 +241,21 @@ function releaseArchiveKind(title) {
   return null;
 }
 
-export function releasePlaybackTier(release) {
+export function releaseUpscaled(title) {
+  return /(?:^|[\W_])up[ ._-]?scal(?:e|ed|ing)(?:$|[\W_])/i.test(title);
+}
+
+export function releasePlaybackTier(release, knownArchive) {
   const { title } = release;
-  const archive = releaseArchiveKind(title);
-  if (archive) return archive === 'download' ? 2 : 1;
+  const archive = knownArchive || releaseArchiveKind(title);
+  if (archive) return archive === 'download' ? 3 : 2;
   // Most indexers omit the container. An H.264 tag is enough to predict
   // remuxing, but the file and opening checks still decide at playback time.
   const subject = /\.(?:mkv|mp4|m4v|mov|webm)(?:"|\s|$)/i.test(title) ? title : 'candidate.mkv';
   return playbackStrategy(subject, title) === 'remux' ? 0 : 1;
 }
 
-function releasePreference(release, media, { manualReleaseSelection = false, allowUnverifiedAnimeAudio = false }) {
+function releasePreference(release, media, { manualReleaseSelection = false, allowUnverifiedAnimeAudio = false, knownArchive }) {
   const episode = media.season && media.episode ? releaseEpisodeTier(release.title, media) : 0;
   const source = qualitySource(release);
   const bitrate = qualityBitrateTier(release, media);
@@ -259,13 +263,14 @@ function releasePreference(release, media, { manualReleaseSelection = false, all
   const match = -releaseMatchScore(release, media);
   const audio = allowUnverifiedAnimeAudio && !englishAudioRelease(release) ? 1 : 0;
   if (manualReleaseSelection) return [episode, audio, Number(source === 7), resolution, source, bitrate, match];
-  const playback = releasePlaybackTier(release);
+  const playback = releasePlaybackTier(release, knownArchive?.(release));
   // Put estimated bandwidth risks behind ordinary candidates, then prefer
   // video copy. Within that path, favour a known good encode over an unknown
   // or heavily compressed one before using resolution as a quality signal.
   return [
-    episode, audio, Number(source === 7), Number(playback === 2),
-    Number(bitrate === 2), playback, bitrate === 3 ? 2 : Number(bitrate === 1), resolution, source, match
+    episode, audio, Number(source === 7), Number(playback === 3),
+    Number(bitrate === 2), Number(releaseUpscaled(release.title)), playback,
+    bitrate === 3 ? 2 : Number(bitrate === 1), resolution, source, match
   ];
 }
 

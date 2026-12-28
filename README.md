@@ -17,7 +17,9 @@ has not finished, the handoff continues the same job rather than starting over.
 With autoplay off or manual release selection enabled, playback stays on demand.
 
 Watchhouse ranks Usenet and torrent releases automatically, favouring compatible
-video that can start sooner while keeping other suitable releases as fallbacks.
+video that can start sooner. Explicit upscales and known archives rank lower
+rather than being hidden. Archive layouts learned during normal Usenet playback
+inform future searches without extra indexer requests.
 There are no quality presets or resolution limits to configure. In Settings,
 enable **Choose releases manually** to see ranked results and pick a release yourself.
 

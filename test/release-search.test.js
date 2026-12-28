@@ -127,6 +127,16 @@ test('automatic ranking picks compatible 4K only when its estimated bandwidth fi
   assert.deepEqual(rankReleases([oversized, unknown, fullHd, uhd], { ...movie, durationHint: 7200 }), [oversized, uhd, fullHd, unknown]);
 });
 
+test('automatic ranking keeps explicit upscales behind native releases without hiding them', () => {
+  const movie = { type: 'movie', title: 'Arrival', year: '2016', durationHint: 6960 };
+  const upscale = { title: 'Arrival.2016.upscaled to 4k 3840x2160 .DTS-HD.MA.7.1.x264.(2) (1)', size: 24773556000 };
+  const native = { title: 'Arrival.2016.REPACK.1080p.NF.WEB-DL.DDP5.1.H.264.DUAL-RiPER', size: 6206567000 };
+  const native4K = { title: 'Arrival.2016.2160p.WEB-DL.H264', size: 15e9 };
+  assert.deepEqual(rankReleases([upscale, native, native4K], movie), [native4K, native, upscale]);
+  assert.deepEqual(rankReleases([upscale], movie), [upscale]);
+  assert.deepEqual(rankReleases([upscale, native], movie, { manualReleaseSelection: true }), [upscale, native]);
+});
+
 test('automatic ranking retains live conversion and archives as fallbacks', () => {
   const movie = { type: 'movie', title: 'Film', durationHint: 3600 };
   const direct = { title: 'Film.1080p.BluRay.H264.mkv', size: 4e9 };

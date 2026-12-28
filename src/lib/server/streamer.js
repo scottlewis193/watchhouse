@@ -8,7 +8,7 @@ import net from 'node:net';
 import tls from 'node:tls';
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
-import { englishAudioRelease, episodeTag, mapTmdbEpisodes, mapTmdbRuntime, mapTmdbSeasons, mapTmdbTitleDetails, mapTmdbTitles, playbackStrategy, rankReleases, releaseDynamicRange, releasePlaybackTier, releasePreferenceKey, releaseQuality, releaseReadiness, releaseResolution, titleVariants, unverifiedAnimeAudioRelease } from '../../../media.js';
+import { englishAudioRelease, episodeTag, mapTmdbEpisodes, mapTmdbRuntime, mapTmdbSeasons, mapTmdbTitleDetails, mapTmdbTitles, playbackStrategy, rankReleases, releaseDynamicRange, releasePlaybackTier, releasePreferenceKey, releaseQuality, releaseReadiness, releaseResolution, releaseUpscaled, titleVariants, unverifiedAnimeAudioRelease } from '../../../media.js';
 import { offlineMediaKey } from '../offline.js';
 import { cancelDownloadJob, isDownloadCancelled, onDownloadCancel, throwIfDownloadCancelled } from './download-cancellation.js';
 import { articleSetIdentity, createReleaseHealthStore, releaseIdentity } from './release-health.js';
@@ -1927,7 +1927,7 @@ export async function catalogueAlternativeTitles(settings, media, { request = tm
     .filter((title, index, titles) => titles.findIndex(other => other.toLowerCase() === title.toLowerCase()) === index)
     .slice(0, 8);
 }
-export async function findReleases(settings, media, includeYear = true, { request = fetch, alternativeTitles = catalogueAlternativeTitles, allowUnverifiedAnimeAudio = false } = {}) {
+export async function findReleases(settings, media, includeYear = true, { request = fetch, alternativeTitles = catalogueAlternativeTitles, allowUnverifiedAnimeAudio = false, knownArchive } = {}) {
   const episodic = media.type === 'tv' && media.season && media.episode;
   // Some indexers return an incomplete set when the movie year is in the query.
   const queryYears = media.type === 'movie' && includeYear && media.year ? [media.year, ''] : [''];
@@ -1973,7 +1973,7 @@ export async function findReleases(settings, media, includeYear = true, { reques
   const primaryTitles = titleVariants(media.title);
   const primary = await search(primaryTitles, mode);
   const unique = releases => [...new Map(releases.map(release => [release.nzbUrl || release.title, release])).values()];
-  const preferences = { manualReleaseSelection: settings.manualReleaseSelection, allowUnverifiedAnimeAudio };
+  const preferences = { manualReleaseSelection: settings.manualReleaseSelection, allowUnverifiedAnimeAudio, knownArchive };
   const rank = (releases, selection = media) => rankReleases(unique(releases), selection, preferences);
   let candidates = primary;
   let ranked = rank(candidates);
@@ -2204,8 +2204,19 @@ export async function preparePlayback(job, settings, { search = findReleases, lo
     }
   }
   const providerHints = hints?.forProvider(settings);
-  const preferences = { manualReleaseSelection: settings.manualReleaseSelection, allowUnverifiedAnimeAudio: true };
+  let releaseArchives, savedArchivePlan;
+  const knownArchive = release => {
+    if (!releaseArchives?.size && !savedArchivePlan) return;
+    const key = releaseIdentity(release);
+    if (releaseArchives?.has(key)) return releaseArchives.get(key);
+    if (savedArchivePlan && (savedArchivePlan.releaseKey ? savedArchivePlan.releaseKey === key : savedArchivePlan.release === release.title)) return 'archive';
+  };
+  const preferences = { manualReleaseSelection: settings.manualReleaseSelection, allowUnverifiedAnimeAudio: true, knownArchive };
   const equivalentPreference = release => releasePreferenceKey(release, job.media, preferences);
+  const reuseSource = release => !automaticForeground || job.selectionStart > 0 || !releaseUpscaled(release);
+  const rememberArchive = (release, progressiveVolumes) => {
+    void persistence?.setReleaseArchive?.(job.media, settings, releaseIdentity(release), progressiveVolumes ? 'archive' : 'download').catch(() => {});
+  };
   const recoveringSource = Boolean(job.rejectedReleases?.size);
   let failedPlanRelease = null;
   let savedDownloadChoice = null;
@@ -2277,7 +2288,7 @@ export async function preparePlayback(job, settings, { search = findReleases, lo
       }
       if (!plan && persistence) {
         const saved = savedPlan;
-        if (saved?.file?.segments?.length && postedFileByteLayout(saved.file)
+        if (saved?.file?.segments?.length && reuseSource(saved.release) && postedFileByteLayout(saved.file)
           && releaseDynamicRange(saved.release) === 'sdr'
           && !job.rejectedReleases?.has(saved.releaseKey || saved.release) && !await health.has(settings, job.media, saved.releaseKey || saved.release)) {
           // A restored plan keeps its original validation, with a cheap live
@@ -2289,7 +2300,7 @@ export async function preparePlayback(job, settings, { search = findReleases, lo
           }
         }
       }
-      if (plan && !job.rejectedReleases?.has(plan.releaseKey || plan.release) && !await health.has(settings, job.media, plan.releaseKey || plan.release)) {
+      if (plan && reuseSource(plan.release) && !job.rejectedReleases?.has(plan.releaseKey || plan.release) && !await health.has(settings, job.media, plan.releaseKey || plan.release)) {
         Object.assign(job, { ...plan, prefetchedSegments: new Map(plan.prefetchedSegments) });
         try {
           if (preflight && !job.offlineDownload && plan.strategy !== 'raw') {
@@ -2319,7 +2330,7 @@ export async function preparePlayback(job, settings, { search = findReleases, lo
     if (!job.manualRelease && !job.offlineDownload && !job.downloadReplacement && !job.progressiveArchiveDisabled) {
       const saved = archivePlans.get(job.media, playbackScope(settings));
       if (saved && releaseDynamicRange(saved.release) !== 'sdr') archivePlans.delete?.(job.media);
-      if (saved && releaseDynamicRange(saved.release) === 'sdr'
+      if (saved && reuseSource(saved.release) && releaseDynamicRange(saved.release) === 'sdr'
         && !job.rejectedReleases?.has(saved.releaseKey || saved.release)
         && !await health.has(settings, job.media, saved.releaseKey || saved.release)) {
         Object.assign(job, saved, { archiveResume: true, status: 'selecting', mode: 'direct', progress: 45, message: 'Reusing the archive video prepared earlier.' });
@@ -2332,7 +2343,7 @@ export async function preparePlayback(job, settings, { search = findReleases, lo
         }
       }
     }
-    if (progressive && savedPlan?.archives?.length && !job.manualRelease && !settings.manualReleaseSelection
+    if (progressive && savedPlan?.archives?.length && reuseSource(savedPlan.release) && !job.manualRelease && !settings.manualReleaseSelection
       && !job.offlineDownload && !job.downloadReplacement && !job.progressiveArchiveDisabled
       && releaseDynamicRange(savedPlan.release) === 'sdr'
       && !job.rejectedReleases?.has(savedPlan.releaseKey || savedPlan.release)
@@ -2359,9 +2370,13 @@ export async function preparePlayback(job, settings, { search = findReleases, lo
       delete job.archives; delete job.file; delete job.preparedSession;
       await persistence.deletePlan(job.media).catch(() => {});
     }
-    const searchCandidates = () => search === findReleases
-      ? search(settings, job.media, true, { allowUnverifiedAnimeAudio: true })
-      : search(settings, job.media, true);
+    const searchCandidates = async () => {
+      if (automaticForeground) {
+        if (savedPlan?.archives?.length) savedArchivePlan = savedPlan;
+        releaseArchives = await persistence?.getReleaseArchives?.(job.media, settings).catch(() => null);
+      }
+      return search(settings, job.media, true, { allowUnverifiedAnimeAudio: true, knownArchive });
+    };
     setJob(job, 'selecting', 'Finding the best available release…', 5); let releases = job.manualRelease ? [job.manualRelease] : await searchCandidates();
     releases = releases.filter(release => releaseDynamicRange(release) === 'sdr');
     if (automaticForeground && providerHints) releases = providerHints.order(releases, equivalentPreference);
@@ -2442,12 +2457,14 @@ export async function preparePlayback(job, settings, { search = findReleases, lo
         return result;
       });
       const files = nzbFiles(nzb), direct = videosFrom(files)[0], archives = archivesFrom(files);
+      const progressiveVolumes = !direct && archives.length ? progressiveArchiveVolumes(archives) : null;
+      if (!direct && archives.length) rememberArchive(release, progressiveVolumes);
       const articleSet = articleSetIdentity(direct ? [direct] : archives);
       const firstSegment = direct ? await checkDirect(direct, articleSet, combined) : null;
       if (firstSegment) providerHints?.record(releaseIdentity(release), { available: true });
       let archiveKind = 'unknown', prefetchedArchiveHeader = null;
-      if (!direct && archives.length && (archiveHeader || archiveCheck) && automaticForeground
-        && Number(settings.maxConnections) !== 1 && progressiveArchiveVolumes(archives)) {
+      if (progressiveVolumes && (archiveHeader || archiveCheck) && automaticForeground
+        && Number(settings.maxConnections) !== 1) {
         try {
           await archiveCheckLimit(async () => {
             try {
@@ -2496,7 +2513,7 @@ export async function preparePlayback(job, settings, { search = findReleases, lo
     // Exhaust the bounded search results before paying for a full archive download.
     let downloadChoice = savedDownloadChoice;
     for await (const description of prefetchReleaseDescriptions(releases, describe, 6,
-      release => `${englishAudioRelease(release) ? 'english' : 'unverified'}:${releasePlaybackTier(release)}`,
+      release => `${englishAudioRelease(release) ? 'english' : 'unverified'}:${Number(automaticForeground && releaseUpscaled(release.title))}:${releasePlaybackTier(release, knownArchive(release))}`,
       release => !job.manualRelease && !settings.manualReleaseSelection && (missingArchiveProbes.get(releaseResolution(release)) || 0) >= 4, {
         deferSlow: automaticForeground,
         readinessKey: equivalentPreference,
@@ -2534,6 +2551,7 @@ export async function preparePlayback(job, settings, { search = findReleases, lo
           obfuscatedProbes++;
           setJob(job, 'selecting', 'Inspecting an obfuscated release…', 12 + i * 4);
           ({ direct, archives } = await probeObfuscatedNzb(nzb, settings));
+          if (!direct && archives.length && persistence?.setReleaseArchive) rememberArchive(release, progressiveArchiveVolumes(archives));
           articleSet = articleSetIdentity(direct ? [direct] : archives);
         }
         if (direct) {
