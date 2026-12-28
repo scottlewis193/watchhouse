@@ -1,8 +1,11 @@
 <script>
   let { item, href, inLibrary = false, onLibraryChange, onWatched, onClearProgress, downloaded = false, disabled = false } = $props();
-  const label = $derived(item.episodeTitle ? `${item.title}, season ${item.season}, episode ${item.episode}: ${item.episodeTitle}` : `${item.title}${item.year ? `, ${item.year}` : ''}`);
+  const episodeCard = $derived(!item.nextEpisode && item.episodeTitle);
+  const label = $derived(item.nextEpisode
+    ? `next episode of ${item.title}, season ${item.season}, episode ${item.episode}${item.episodeTitle ? `: ${item.episodeTitle}` : ''}`
+    : item.episodeTitle ? `${item.title}, season ${item.season}, episode ${item.episode}: ${item.episodeTitle}` : `${item.title}${item.year ? `, ${item.year}` : ''}`);
   const playHref = $derived(`${href}${href.includes('?') ? '&' : '?'}play=1${item.position ? '&resume=1' : ''}`);
-  const artwork = $derived(item.episodeStill || item.poster);
+  const artwork = $derived(item.nextEpisode ? item.poster : item.episodeStill || item.poster);
   function recoverArtwork(event) {
     const image = event.currentTarget;
     if (item.poster && image.getAttribute('src') !== item.poster) image.src = item.poster;
@@ -20,8 +23,8 @@
       {/key}
       <span class="absolute inset-0 bg-gradient-to-t from-black/45 via-transparent to-black/5 opacity-0 transition duration-500 group-hover:opacity-100 group-focus-within:opacity-100"></span>
       {#if item.progressPercent > 0}<span class="absolute inset-x-0 bottom-0 h-1 bg-black/70" role="progressbar" aria-label={item.progressPercent < 1 ? 'Less than 1% watched' : `${Math.round(item.progressPercent)}% watched`} aria-valuemin="0" aria-valuemax="100" aria-valuenow={Number(item.progressPercent.toFixed(1))}><span class="block h-full bg-primary" style={`width: max(2px, ${item.progressPercent}%)`}></span></span>{/if}
-      {#if item.nextEpisode}<span class="absolute bottom-2 left-2 border border-white/25 bg-black/80 px-2 py-1 text-xs font-semibold text-white">Next episode</span>
-      {:else if downloaded}<span class="absolute bottom-2 left-2 border border-white/25 bg-black/75 px-2 py-1 text-[9px] font-semibold tracking-[0.15em] text-white">OFFLINE</span>{/if}
+      {#if downloaded}<span class="absolute bottom-2 left-2 border border-white/25 bg-black/75 px-2 py-1 text-[9px] font-semibold tracking-[0.15em] text-white {item.nextEpisode ? 'group-hover:invisible' : ''}">OFFLINE</span>{/if}
+      {#if item.nextEpisode && !disabled}<span aria-hidden="true" class="pointer-events-none invisible absolute bottom-2 left-2 border border-white/25 bg-black/80 px-2 py-1 text-xs font-semibold text-white group-hover:visible">Next episode</span>{/if}
       {#if disabled}<span class="absolute inset-x-2 bottom-2 bg-black/80 px-2 py-1.5 text-center text-[10px] font-semibold tracking-wide text-white">NOT DOWNLOADED</span>{/if}
     </figure>
     </a>
@@ -44,8 +47,8 @@
   </div>
   <a class="media-card-link block focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-primary" href={disabled ? undefined : href} aria-label={`View details for ${label}`} aria-disabled={disabled} onclick={(event) => { if (disabled) event.preventDefault(); }}>
     <span class="media-card-meta block">
-      <span class="media-card-title block truncate">{item.episodeTitle || item.title}</span>
-      <span class="media-card-detail block truncate">{item.episodeTitle ? `${item.title} · S${item.season} E${item.episode}` : item.year || (item.type === 'tv' ? 'Series' : 'Film')}</span>
+      <span class="media-card-title block truncate">{episodeCard ? item.episodeTitle : item.title}</span>
+      <span class="media-card-detail block truncate">{episodeCard ? `${item.title} · S${item.season} E${item.episode}` : item.year || (item.type === 'tv' ? 'Series' : 'Film')}</span>
     </span>
   </a>
   {#if onLibraryChange}

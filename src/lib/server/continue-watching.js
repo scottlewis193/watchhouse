@@ -22,7 +22,7 @@ export async function nextContinueWatchingEpisodes({ progress, continueWatching 
       const find = async (season, after) => (await episodes(last.id, season)).find(item => item.number > after && !watched.has(episodeKey(season, item.number)));
       const card = (season, episode) => episode.airDate && episode.airDate > today ? null : {
         ...last, season, episode: episode.number, episodeTitle: episode.name,
-        durationHint: episode.runtime ? episode.runtime * 60 : undefined, episodeStill: episode.still, nextEpisode: true
+        durationHint: episode.runtime ? episode.runtime * 60 : undefined, nextEpisode: true
       };
       const next = await find(last.season, last.episode);
       if (next) return card(last.season, next);

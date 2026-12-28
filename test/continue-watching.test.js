@@ -18,7 +18,7 @@ test('a series with a resume stays on that episode; completed series get the nex
       return [episode(3), episode(4), episode(5, { still: '/still.jpg', runtime: 42 })];
     }
   });
-  assert.deepEqual(items, [{ ...media(1, 1, 5), episodeTitle: 'Episode 5', durationHint: 2520, episodeStill: '/still.jpg', nextEpisode: true }]);
+  assert.deepEqual(items, [{ ...media(1, 1, 5), episodeTitle: 'Episode 5', durationHint: 2520, nextEpisode: true }]);
 });
 
 test('the shelf rolls across seasons without offering unaired, finished, or unavailable series', async () => {
