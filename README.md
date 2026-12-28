@@ -20,9 +20,10 @@ Watchhouse ranks Usenet and torrent releases automatically, favouring compatible
 video that can start sooner. Explicit upscales and known archives rank lower
 rather than being hidden. Archive layouts learned during normal Usenet playback
 inform future searches without extra indexer requests. On Play, Watchhouse
-first inspects up to three likely standalone releases that don't need video
-re-encoding. If none pass the startup checks, it falls back to the rest of the
-same search. Posters don't trigger an indexer search or download in advance.
+first inspects up to three likely standalone releases at the top-ranked
+resolution that don't need video re-encoding. If none pass the startup checks,
+it falls back to the rest of the same search. Posters don't trigger an indexer
+search or download in advance.
 If the top NZB is still loading after 1.5 seconds, a ready standalone release
 of equivalent quality can go first without another indexer request.
 For standalone H.264 MKV movies with timeline repair enabled, a clean short

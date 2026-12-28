@@ -807,14 +807,16 @@ for (const alternate of ['equivalent', 'unavailable', 'different resolution', 'a
         health: { has: async () => false }, plans: createPlaybackPlanCache()
       });
     } finally { clearTimeout(timer); finishNzb(); }
-    assert.deepEqual(loads, [preferred.title, other.title], 'do not refetch either NZB');
+    const sameResolution = alternate !== 'different resolution';
+    assert.deepEqual(loads, sameResolution ? [preferred.title, other.title] : [preferred.title],
+      'do not refetch NZBs or fetch lower resolutions ahead of a usable higher-ranked source');
     assert.deepEqual(attempts, alternate === 'equivalent' ? ['ready'] : alternate === 'unavailable' ? ['ready', 'preferred'] : ['preferred']);
     assert.equal(playback.release, alternate === 'equivalent' ? other.title : preferred.title);
     assert.equal(playback.status, 'ready');
     assert.equal(playback.events.some(event => event.activity === 'release-nzb-deferred'),
       alternate === 'equivalent' || alternate === 'unavailable');
     const timed = playback.events.filter(event => event.activity === 'release-nzb-ready');
-    assert.equal(timed[0]?.candidate, 2, 'even a nonselected NZB gets its own completion time');
+    assert.equal(timed[0]?.candidate, sameResolution ? 2 : 1, 'even a nonselected shortlisted NZB gets its own completion time');
   });
 }
 

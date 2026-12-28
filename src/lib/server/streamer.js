@@ -2582,9 +2582,10 @@ export async function preparePlayback(job, settings, { search = findReleases, lo
     };
     // Keep the unfiltered ranking as fallback without asking the indexer again.
     const directIndices = [];
-    if (automaticForeground && !settings.frameInterpolation && !job.nextPreparation && !job.downloadReplacement) {
+    if (releases.length && automaticForeground && !settings.frameInterpolation && !job.nextPreparation && !job.downloadReplacement) {
+      const resolution = releaseResolution(releases[0]);
       for (let i = 0; i < releases.length && directIndices.length < 3; i++) {
-        if (likelyDirectRelease(releases[i], job.media, knownArchive(releases[i]))) directIndices.push(i);
+        if (releaseResolution(releases[i]) === resolution && likelyDirectRelease(releases[i], job.media, knownArchive(releases[i]))) directIndices.push(i);
       }
     }
     async function* candidates() {
