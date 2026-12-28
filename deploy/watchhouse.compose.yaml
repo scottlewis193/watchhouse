@@ -28,7 +28,7 @@ services:
       com.centurylinklabs.watchtower.enable: "false"
 
   watchhouse:
-    image: scottlewis193/watchhouse:sha-4d63cae6a824450ac5ff5cad9d0d15b33d3a8861
+    image: scottlewis193/watchhouse:sha-45502365193cbfc6c7f9e913b906ffcdf6f58fed
     pull_policy: missing
     platform: linux/amd64
     restart: unless-stopped
