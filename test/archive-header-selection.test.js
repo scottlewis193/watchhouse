@@ -95,27 +95,39 @@ for (const code of ['ARCHIVE_ENCRYPTED', 'ARCHIVE_UNSUPPORTED']) {
   });
 }
 
-for (const [description, manual, labels, selected] of [
-  ['breaking exact automatic ranking ties', false, ['Archive', 'Direct'], 1],
-  ['preserving distinct automatic source preferences', false, ['BluRay.Archive', 'WEBRip.Direct'], 0],
-  ['preserving manual release order', true, ['Archive', 'Direct'], 0]
+for (const { description, labels, manual = false, selected = 0, size, resolution = '1080p', failDirect = false, video = 'film.mkv' } of [
+  { description: 'breaking exact automatic ranking ties', labels: ['Archive', 'Direct'], selected: 1 },
+  { description: 'choosing standalone video copy across source preferences', labels: ['BluRay.H264.Archive', 'WEBRip.H264.Direct'], selected: 1 },
+  { description: 'preserving playback effort when the alternate needs video conversion', labels: ['BluRay.H264.Archive', 'WEBRip.H264.Direct'], video: 'film.webm' },
+  { description: 'keeping the archive when the checked alternate fails live playback', labels: ['BluRay.H264.Archive', 'WEBRip.H264.Direct'], failDirect: true },
+  { description: 'preserving resolution', labels: ['BluRay.H264.Archive', 'WEBRip.H264.Direct'], resolution: '720p' },
+  { description: 'preserving a reasonable bitrate', labels: ['BluRay.H264.Archive', 'WEBRip.H264.Direct'], size: 100e9 },
+  { description: 'preserving manual release order', labels: ['BluRay.H264.Archive', 'WEBRip.H264.Direct'], manual: true }
 ]) {
   test(`actual NZB readiness respects release order when ${description}`, async () => {
-    const choices = labels.map(release), opened = [], job = { media, events: [] };
+    const [archive, direct] = labels.map(release);
+    const choices = [archive, { title: direct.title.replace('1080p', resolution), size }];
+    const opened = [], checked = [], job = { media, events: [] };
     let checkedDirect;
     const directReady = new Promise(resolve => { checkedDirect = resolve; });
     await preparePlayback(job, { maxConnections: 4, manualReleaseSelection: manual }, {
       search: async () => choices,
-      load: async candidate => nzb(candidate === choices[0] ? 'film.rar' : 'film.mkv', candidate.title),
+      load: async candidate => nzb(candidate === choices[0] ? 'film.rar' : video, candidate.title),
       check: async () => { checkedDirect(); return Buffer.from('validated media'); },
       archiveCheck: null,
       archiveHeader: async () => { await directReady; await new Promise(resolve => setImmediate(resolve)); return { kind: 'stored' }; },
       progressive: async candidate => { opened.push(candidate.release); return true; },
+      preflight: failDirect ? async candidate => {
+        checked.push(candidate.release);
+        if (candidate.release === choices[1].title) throw Object.assign(new Error('Opening has a timestamp gap'), { code: 'INVALID_MEDIA_TIMELINE' });
+        return { close: async () => {} };
+      } : null,
       health: { has: async () => false, reject: async () => {} }, plans: createPlaybackPlanCache()
     });
     assert.equal(job.status, 'ready');
     assert.equal(job.release, choices[selected].title);
     assert.deepEqual(opened, selected === 0 ? [choices[0].title] : []);
+    if (failDirect) assert.deepEqual(checked, [choices[1].title]);
   });
 }
 

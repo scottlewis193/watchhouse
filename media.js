@@ -233,6 +233,12 @@ export function releaseQuality(release, media) {
   };
 }
 
+export function comparableStandalone(archive, standalone, media) {
+  const resolution = releaseResolution(archive);
+  return resolution > 0 && resolution === releaseResolution(standalone)
+    && qualitySource(standalone) !== 7 && qualityBitrateTier(standalone, media) <= 1;
+}
+
 function releaseArchiveKind(title) {
   // Split ZIP is not a supported progressive layout. A single ZIP or 7z,
   // split 7z, and RAR can still stream if their actual layout permits it.

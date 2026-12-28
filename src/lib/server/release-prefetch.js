@@ -35,13 +35,13 @@ async function preparedCandidate(pending, softWaitMs, clock) {
   }
 }
 
-// Keep lookahead bounded within each ranking tier. Dynamic deferral never drops
-// candidates or crosses a tier. Slow-description deferral is explicitly opt-in;
-// readinessKey must include every size/audio/resolution/playback preference.
+// Keep lookahead bounded within each group and never drop deferred candidates.
+// Slow descriptions can defer only to equivalent releases. An explicit
+// override can consider ready candidates in the same group across rank keys.
 export async function* prefetchReleaseDescriptions(releases, load, width = 3, groupKey, deferred, options = {}) {
   const controller = new AbortController();
   const count = Math.max(1, Math.min(releases.length, width));
-  const { deferSlow = false, readinessKey, preparedPriority, softWaitMs = 1500, clock = defaultClock } = options;
+  const { deferSlow = false, readinessKey, preparedPriority, canPreferReady, softWaitMs = 1500, clock = defaultClock } = options;
   const slowDeferral = deferSlow === true && typeof readinessKey === 'function' && count > 1;
   const preferPrepared = typeof preparedPriority === 'function' && typeof readinessKey === 'function' && count > 1;
   const start = index => {
@@ -86,15 +86,18 @@ export async function* prefetchReleaseDescriptions(releases, load, width = 3, gr
         let priority = preparedPriority(prepared.outcome.value, releases[prepared.index]);
         if (!Number.isFinite(priority)) priority = Infinity;
         for (const candidate of pending) {
-          if (!candidate.settled || candidate.readiness !== prepared.readiness || !('value' in candidate.outcome)) continue;
+          if (!candidate.settled || !('value' in candidate.outcome)) continue;
           const alternative = preparedPriority(candidate.outcome.value, releases[candidate.index]);
-          if (Number.isFinite(alternative) && alternative < priority) { item = candidate; priority = alternative; }
+          if (Number.isFinite(alternative) && alternative < priority
+            && (candidate.readiness === prepared.readiness || canPreferReady?.(
+              prepared.outcome.value, candidate.outcome.value, releases[prepared.index], releases[candidate.index]
+            ))) {
+            item = candidate; priority = alternative;
+          }
         }
       }
-      if (item !== pending[0]) {
-        if (item !== prepared) options.onReadinessPreferred?.(pending[0].index, item.index);
-        else options.onDeferred?.(pending[0].index, item.index);
-      }
+      if (prepared !== pending[0]) options.onDeferred?.(pending[0].index, prepared.index);
+      if (item !== prepared) options.onReadinessPreferred?.(prepared.index, item.index);
       pending.splice(pending.indexOf(item), 1);
       yield { index: item.index, ...item.outcome };
     }

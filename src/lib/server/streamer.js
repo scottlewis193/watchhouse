@@ -8,7 +8,7 @@ import net from 'node:net';
 import tls from 'node:tls';
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
-import { englishAudioRelease, episodeTag, mapTmdbEpisodes, mapTmdbRuntime, mapTmdbSeasons, mapTmdbTitleDetails, mapTmdbTitles, playbackStrategy, rankReleases, releaseDynamicRange, releasePlaybackTier, releasePreferenceKey, releaseQuality, releaseReadiness, releaseResolution, releaseUpscaled, titleVariants, unverifiedAnimeAudioRelease } from '../../../media.js';
+import { comparableStandalone, englishAudioRelease, episodeTag, mapTmdbEpisodes, mapTmdbRuntime, mapTmdbSeasons, mapTmdbTitleDetails, mapTmdbTitles, playbackStrategy, rankReleases, releaseDynamicRange, releasePlaybackTier, releasePreferenceKey, releaseQuality, releaseReadiness, releaseResolution, releaseUpscaled, titleVariants, unverifiedAnimeAudioRelease } from '../../../media.js';
 import { offlineMediaKey } from '../offline.js';
 import { cancelDownloadJob, isDownloadCancelled, onDownloadCancel, throwIfDownloadCancelled } from './download-cancellation.js';
 import { articleSetIdentity, createReleaseHealthStore, releaseIdentity } from './release-health.js';
@@ -2518,9 +2518,13 @@ export async function preparePlayback(job, settings, { search = findReleases, lo
         deferSlow: automaticForeground,
         readinessKey: equivalentPreference,
         preparedPriority: automaticForeground ? value => value.streamingReadiness : undefined,
+        canPreferReady: (current, alternative, archive, standalone) =>
+          !current.direct && current.archives.length > 0 && !knownArchive(archive)
+          && alternative.firstSegment && playbackStrategy(alternative.direct.subject, standalone.title) === 'remux'
+          && comparableStandalone(archive, standalone, job.media),
         onReadinessPreferred: (preferred, replacement) => {
-          markReleaseSelection(job, candidateIndices[preferred], 'deferred', 'An equivalent ready source can stream with less archive preparation.');
-          jobEvent(job, 'release-readiness-preferred', 'Trying an already checked equivalent with less startup work.', {
+          markReleaseSelection(job, candidateIndices[preferred], 'deferred', 'An already checked source needs less playback preparation.');
+          jobEvent(job, 'release-readiness-preferred', 'Trying an already checked source with less startup work.', {
             candidate: candidateIndices[preferred] + 1, replacement: candidateIndices[replacement] + 1
           });
         },
