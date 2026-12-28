@@ -7,6 +7,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createSourceProbe } from '../src/lib/server/source-probe.js';
 import { createServer } from 'node:http';
+import { createHlsSession } from '../src/lib/server/hls-session.js';
+import { startHlsConversion } from '../src/lib/server/streamer.js';
 
 const run = promisify(execFile);
 
@@ -95,6 +97,50 @@ test('unsafe or incomplete archive identities fall back to full probing without 
     await probe(options);
     assert.equal(executions, 4, 'unverified article identity must not become a cache key');
   });
+});
+
+test('six-second inspection reaches delayed audio without reading the full opening window', async () => {
+  await withSource(async input => {
+    const result = await createSourceProbe()({ input, execute, combined: true, openingSeconds: 6 });
+    assert.equal(result.streams.length, 3);
+    assert.ok(result.packets.some(packet => packet.stream_index === 2 && Number(packet.dts_time) > 4));
+    assert.ok(result.packets.every(packet => Number(packet.dts_time) < 6.2));
+  });
+});
+
+for (const early of [false, true]) test(`a ${early ? 'suspicious opening falls back to full validation' : 'later timestamp gap rejects a direct movie after startup'}`, { timeout: 10000 }, async () => {
+  const root = await mkdtemp(join(tmpdir(), 'source-opening-gap-'));
+  let session;
+  try {
+    const file = join(root, 'gap.mkv');
+    const select = `select='not(between(t,${early ? '2,7' : '8,14'}))'`;
+    await run('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=160x90:rate=25:duration=24',
+      '-f', 'lavfi', '-i', 'sine=frequency=440:duration=24',
+      '-vf', select, '-af', `a${select}`,
+      '-fps_mode', 'vfr', '-c:v', 'libx264', '-preset', 'ultrafast', '-g', '50', '-c:a', 'aac', file]);
+    const bytes = await readFile(file);
+    const job = { media: { type: 'movie', id: -1 }, mode: 'direct', strategy: 'remux', events: [], release: 'Local H.264 fixture',
+      file: { subject: 'gap.mkv', segments: [{ id: 'local-fixture', decodedBytes: bytes.length }] }, prefetchedSegments: new Map([[0, bytes]]) };
+    const opening = createHlsSession({ root, produce: directory =>
+      startHlsConversion(job, { preflight: true, repairVideoTimeline: true }, 0, directory, undefined, async () => []) });
+    if (early) {
+      await assert.rejects(opening, { code: 'SOURCE_UNAVAILABLE' });
+      assert.ok(job.rejectedReleases.has(job.release));
+      assert.ok(!job.events.some(event => event.activity === 'encoding-start'));
+      return;
+    }
+    session = await opening;
+    await session.ready();
+    assert.equal(job.events.find(event => event.activity === 'metadata-ready').openingSeconds, 6);
+    assert.equal(job.rejectedReleases, undefined);
+    assert.ok((await session.read('segment-000000.m4s')).length > 0);
+    const deadline = Date.now() + 3000;
+    while (!session.health().failed && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 20));
+    assert.equal(session.health().failed, true);
+    assert.ok(job.rejectedReleases.has(job.release));
+    await assert.rejects(session.read('index.m3u8'), { code: 'INVALID_MEDIA_TIMELINE' });
+    await assert.rejects(session.read('segment-000000.m4s'), { code: 'INVALID_MEDIA_TIMELINE' });
+  } finally { await session?.close(); await rm(root, { recursive: true, force: true }); }
 });
 
 test('combined inspection always reads fresh packets covering the opening twenty seconds', { timeout: 20000 }, async () => {

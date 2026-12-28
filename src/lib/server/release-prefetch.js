@@ -4,11 +4,12 @@ const defaultClock = {
   clearTimeout: timer => clearTimeout(timer)
 };
 
-async function preparedCandidate(pending, softWaitMs, clock) {
+async function preparedCandidate(pending, softWaitMs, clock, isReady) {
   const preferred = pending[0];
   if (preferred.settled || preferred.readiness == null) return preferred;
+  const readyForPlayback = item => item.settled && 'value' in item.outcome && isReady(item.outcome.value);
   const alternatives = pending.slice(1).filter(item =>
-    item.readiness === preferred.readiness && (!item.settled || 'value' in item.outcome));
+    item.readiness === preferred.readiness && (!item.settled || readyForPlayback(item)));
   if (!alternatives.length) return preferred;
 
   let timer;
@@ -22,7 +23,7 @@ async function preparedCandidate(pending, softWaitMs, clock) {
       ]);
     }
     while (!preferred.settled) {
-      const ready = alternatives.find(item => item.settled && 'value' in item.outcome);
+      const ready = alternatives.find(readyForPlayback);
       if (ready) return ready;
       const waiting = alternatives.filter(item => !item.settled);
       if (!waiting.length) break;
@@ -41,7 +42,7 @@ async function preparedCandidate(pending, softWaitMs, clock) {
 export async function* prefetchReleaseDescriptions(releases, load, width = 3, groupKey, deferred, options = {}) {
   const controller = new AbortController();
   const count = Math.max(1, Math.min(releases.length, width));
-  const { deferSlow = false, readinessKey, preparedPriority, canPreferReady, softWaitMs = 1500, clock = defaultClock } = options;
+  const { deferSlow = false, readinessKey, preparedPriority, canPreferReady, softWaitMs = 1500, clock = defaultClock, isReady = () => true } = options;
   const slowDeferral = deferSlow === true && typeof readinessKey === 'function' && count > 1;
   const preferPrepared = typeof preparedPriority === 'function' && typeof readinessKey === 'function' && count > 1;
   const start = index => {
@@ -79,7 +80,7 @@ export async function* prefetchReleaseDescriptions(releases, load, width = 3, gr
         const [index] = remaining.splice(slot, 1);
         pending.push(start(index));
       }
-      const prepared = slowDeferral ? await preparedCandidate(pending, softWaitMs, clock) : pending[0];
+      const prepared = slowDeferral ? await preparedCandidate(pending, softWaitMs, clock, isReady) : pending[0];
       await prepared.result;
       let item = prepared;
       if (preferPrepared && prepared.readiness != null && 'value' in prepared.outcome) {

@@ -59,7 +59,7 @@ export function createSourceProbe({ maximumEntries = 64, maximumBytes = 1024 * 1
     cache.delete(key);
     bytes -= cached.bytes;
   };
-  return async function probeSource({ input, execute, signal, source, archives, archiveSource, scope = '', readTimeout = '15000000', inputOptions = [], combined = false }) {
+  return async function probeSource({ input, execute, signal, source, archives, archiveSource, scope = '', readTimeout = '15000000', inputOptions = [], combined = false, openingSeconds = 20 }) {
     signal?.throwIfAborted();
     // Packet scans remain fresh: cache hits must never replace the twenty-second
     // timeline check, nor delay ordinary paths' early metadata publication.
@@ -75,7 +75,7 @@ export function createSourceProbe({ maximumEntries = 64, maximumBytes = 1024 * 1
     const inspect = options => execute(['-v', 'error', '-rw_timeout', readTimeout,
       // Seeking to zero on a non-seekable input can discard packets buffered
       // during stream analysis. Start from those packets, not the later cursor.
-      ...(combined ? ['-read_intervals', options[options.indexOf('-seekable') + 1] === '0' ? '%+20' : '0%+20', '-show_packets'] : []),
+      ...(combined ? ['-read_intervals', `${options.includes('-seekable') && options[options.indexOf('-seekable') + 1] === '0' ? '' : '0'}%+${openingSeconds}`, '-show_packets'] : []),
       '-show_entries', entries + (combined ? ':packet=stream_index,dts_time' : ''),
       '-of', 'json', ...options, input]);
     const linear = inputOptions.length === 0 && /^https?:\/\//i.test(input)

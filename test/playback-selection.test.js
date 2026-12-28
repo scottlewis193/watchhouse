@@ -767,6 +767,138 @@ test('a selected direct source is retained for resume', async () => {
   assert.deepEqual(starts, [0, 30]);
 });
 
+test('direct-first only checks the selected standalone body and skips the normal NZB lookahead', async () => {
+  const playback = job(), loaded = [], checked = [];
+  const direct = ['A', 'B', 'C', 'D'].map(suffix => ({ title: `Slow.Horses.S01E02.1080p.x264.${suffix}` }));
+  await preparePlayback(playback, {}, {
+    search: async () => [{ title: 'Slow.Horses.S01E02.1080p.x265' }, ...direct],
+    load: async release => { loaded.push(release.title); return nzb('mkv'); },
+    check: async (_file, { onOpeningArticle }) => { checked.push(onOpeningArticle); return Buffer.from('video'); },
+    health: { has: async () => false }, plans: createPlaybackPlanCache()
+  });
+  assert.equal(playback.status, 'ready');
+  assert.equal(playback.release, direct[0].title);
+  assert.deepEqual(loaded, direct.slice(0, 3).map(release => release.title));
+  assert.equal(checked.length, 1);
+});
+
+for (const alternate of ['equivalent', 'unavailable', 'different resolution', 'archive']) {
+  test(`direct-first grace with an ${alternate} alternate`, { timeout: 5000 }, async () => {
+    const playback = job(), attempts = [], loads = [];
+    const preferred = { title: 'Slow.Horses.S01E02.1080p.x264.Preferred' };
+    const other = { title: `Slow.Horses.S01E02.${alternate === 'different resolution' ? '720' : '1080'}p.x264.Ready` };
+    let finishNzb;
+    const slow = new Promise(resolve => { finishNzb = resolve; });
+    const timer = setTimeout(finishNzb, 2300);
+    try {
+      await preparePlayback(playback, { playbackDiagnostics: true }, {
+        search: async () => [preferred, other],
+        load: async release => {
+          loads.push(release.title);
+          if (release === preferred) await slow;
+          return nzb(release === other && alternate === 'archive' ? 'rar' : 'mkv').replace('>article<', `>${release === preferred ? 'preferred' : 'ready'}<`);
+        },
+        check: async file => {
+          const id = file.segments[0].id;
+          attempts.push(id);
+          if (id === 'ready') finishNzb();
+          return id === 'ready' && alternate === 'unavailable' ? null : Buffer.from('video');
+        },
+        health: { has: async () => false }, plans: createPlaybackPlanCache()
+      });
+    } finally { clearTimeout(timer); finishNzb(); }
+    assert.deepEqual(loads, [preferred.title, other.title], 'do not refetch either NZB');
+    assert.deepEqual(attempts, alternate === 'equivalent' ? ['ready'] : alternate === 'unavailable' ? ['ready', 'preferred'] : ['preferred']);
+    assert.equal(playback.release, alternate === 'equivalent' ? other.title : preferred.title);
+    assert.equal(playback.status, 'ready');
+    assert.equal(playback.events.some(event => event.activity === 'release-nzb-deferred'),
+      alternate === 'equivalent' || alternate === 'unavailable');
+    const timed = playback.events.filter(event => event.activity === 'release-nzb-ready');
+    assert.equal(timed[0]?.candidate, 2, 'even a nonselected NZB gets its own completion time');
+  });
+}
+
+test('local NZB timing separates response headers from a delayed body', async () => {
+  const playback = job();
+  const indexer = createServer((_req, res) => {
+    res.writeHead(200, { 'content-type': 'application/xml' });
+    res.flushHeaders();
+    setTimeout(() => res.end(nzb('mkv')), 80);
+  });
+  await new Promise(resolve => indexer.listen(0, '127.0.0.1', resolve));
+  try {
+    await preparePlayback(playback, { playbackDiagnostics: true }, {
+      search: async () => [{ title: 'Slow.Horses.S01E02.1080p.x264', nzbUrl: `http://127.0.0.1:${indexer.address().port}/nzb` }],
+      check: async () => Buffer.from('video'), health: { has: async () => false }, plans: createPlaybackPlanCache()
+    });
+    assert.equal(playback.status, 'ready');
+    const timing = playback.events.find(event => event.activity === 'release-nzb-ready');
+    assert.ok(Number.isFinite(timing?.headersMs));
+    assert.ok(timing.bodyMs >= 40, 'the response body wait must not be counted as waiting for headers');
+    assert.ok(timing.elapsedMs >= timing.bodyMs);
+  } finally {
+    indexer.closeAllConnections();
+    await new Promise(resolve => indexer.close(resolve));
+  }
+});
+
+test('an archive disguised as direct remains in the fallback without another search or NZB fetch', async () => {
+  const playback = job();
+  const release = { title: 'Slow.Horses.S01E02.1080p.x264' };
+  let searches = 0, loads = 0;
+  await preparePlayback(playback, {}, {
+    search: async () => { searches++; return [release]; },
+    load: async () => { loads++; return nzb('rar'); },
+    check: async () => assert.fail('archive must not enter the direct-file check'),
+    progressive: async candidate => { candidate.status = 'ready'; return true; },
+    archive: async () => assert.fail('progressive archive should not require a download'),
+    health: { has: async () => false }, plans: createPlaybackPlanCache()
+  });
+  assert.equal(playback.status, 'ready');
+  assert.equal(playback.release, release.title);
+  assert.equal(searches, 1);
+  assert.equal(loads, 1);
+});
+
+for (const missing of [false, true]) {
+  test(`direct startup overlaps the remaining article checks but ${missing ? 'rejects a missing sample' : 'waits before publishing playback'}`, async () => {
+    const playback = job(), release = { title: 'Slow.Horses.S01E02.1080p.x264' };
+    let finishChecks, sawOpening, closed = false;
+    const checks = new Promise(resolve => { finishChecks = resolve; });
+    const opening = new Promise(resolve => { sawOpening = resolve; });
+    const preparation = preparePlayback(playback, {}, {
+      search: async () => [release], load: async () => nzb('mkv'),
+      check: async (_file, { onOpeningArticle }) => {
+        const first = Buffer.from('video');
+        onOpeningArticle(first);
+        await checks;
+        if (missing) throw Object.assign(new Error('Missing sample.'), { code: 'USENET_ARTICLE_MISSING' });
+        return first;
+      },
+      preflight: (candidate, settings, start, options) => preflightLiveCandidate(candidate, settings, start, {
+        ...options,
+        sessionFactory: async () => ({
+          read: async () => Buffer.from('#EXTINF:2.0,'),
+          close: async () => { closed = true; }
+        }),
+        inspect: async () => {
+          sawOpening();
+          return [{ codec_type: 'video', start_time: '0' }, { codec_type: 'audio', start_time: '0' }];
+        }
+      }),
+      health: { has: async () => false, reject: async () => {} }, plans: createPlaybackPlanCache()
+    });
+    try {
+      assert.equal(await Promise.race([opening.then(() => 'opening'), preparation.then(() => 'finished')]), 'opening');
+      assert.equal(playback.status, 'selecting');
+      assert.equal(playback.preparedSession, undefined);
+    } finally { finishChecks(); await preparation; }
+    assert.equal(playback.status, missing ? 'error' : 'ready');
+    assert.equal(Boolean(playback.preparedSession), !missing);
+    assert.equal(closed, missing);
+  });
+}
+
 test('slow availability checks do not leave NZB request slots idle', async () => {
   let releaseChecks, loadedSixth;
   const gate = new Promise(resolve => { releaseChecks = resolve; });

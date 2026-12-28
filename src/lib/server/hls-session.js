@@ -46,7 +46,8 @@ export async function createHlsSession({ root, produce, signal, idleMs = 180000,
     catch (error) { await rm(directory, { recursive: true, force: true }); throw error; }
     if (signal?.aborted) { await producer.stop(); throw signal.reason; }
     let failure = null, completed = false, closed = false, closing, timer, monitor, bytes = 0, paused = false, detached = false, position = 0, checking = false;
-    void producer.completion.then(() => { completed = true; }, error => { failure = error; });
+    let openingReview;
+    void producer.completion.then(() => { completed = true; }, error => { failure ||= error; });
     function touch() {
       if (closed) throw new Error('Playback session has closed.');
       clearTimeout(timer);
@@ -56,6 +57,7 @@ export async function createHlsSession({ root, produce, signal, idleMs = 180000,
     function close() {
       if (closing) return closing;
       closed = true; clearTimeout(timer); clearInterval(monitor);
+      openingReview?.abort();
       signal?.removeEventListener('abort', close);
       closing = (async () => {
         try { await producer.stop(); }
@@ -70,8 +72,21 @@ export async function createHlsSession({ root, produce, signal, idleMs = 180000,
     async function read(asset) {
       if (!/^(index\.m3u8|init\.mp4|segment-\d{6,}\.m4s)$/.test(asset)) throw new Error('Invalid playback asset.');
       touch();
+      if (failure?.code === 'INVALID_MEDIA_TIMELINE') throw failure;
       const bytes = await readFile(join(directory, asset));
-      if (asset !== 'index.m3u8') return bytes;
+      if (failure?.code === 'INVALID_MEDIA_TIMELINE') throw failure;
+      if (asset !== 'index.m3u8') {
+        if (!openingReview && !closed && !failure && asset.endsWith('.m4s') && producer.verifyOpening) {
+          openingReview = new AbortController();
+          const { signal } = openingReview;
+          void producer.verifyOpening(signal).catch(async error => {
+            if (signal.aborted) return;
+            failure = error;
+            await producer.stop();
+          }).catch(() => {});
+        }
+        return bytes;
+      }
       if (failure && !playlistCoversExpectedDuration(bytes, producer.expectedDuration)) throw failure;
       // FFmpeg can write ENDLIST while unwinding a failed input. Until its
       // completion succeeds, keep the player polling rather than ending early.

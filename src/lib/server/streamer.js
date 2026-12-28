@@ -8,7 +8,7 @@ import net from 'node:net';
 import tls from 'node:tls';
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
-import { comparableStandalone, englishAudioRelease, episodeTag, mapTmdbEpisodes, mapTmdbRuntime, mapTmdbSeasons, mapTmdbTitleDetails, mapTmdbTitles, playbackStrategy, rankReleases, releaseDynamicRange, releasePlaybackTier, releasePreferenceKey, releaseQuality, releaseReadiness, releaseResolution, releaseUpscaled, titleVariants, unverifiedAnimeAudioRelease } from '../../../media.js';
+import { comparableStandalone, englishAudioRelease, episodeTag, likelyDirectRelease, mapTmdbEpisodes, mapTmdbRuntime, mapTmdbSeasons, mapTmdbTitleDetails, mapTmdbTitles, playbackStrategy, rankReleases, releaseDynamicRange, releasePlaybackTier, releasePreferenceKey, releaseQuality, releaseReadiness, releaseResolution, releaseUpscaled, titleVariants, unverifiedAnimeAudioRelease } from '../../../media.js';
 import { offlineMediaKey } from '../offline.js';
 import { cancelDownloadJob, isDownloadCancelled, onDownloadCancel, throwIfDownloadCancelled } from './download-cancellation.js';
 import { articleSetIdentity, createReleaseHealthStore, releaseIdentity } from './release-health.js';
@@ -464,6 +464,9 @@ export async function postedFileAvailable(file, settings, connect = connectNntp)
     if (!playableMediaHeader(file.subject, header)) return null;
     const first = Buffer.concat(chunks);
     if ((partBegin && partBegin !== 1) || !applyYencByteLayout(file, { decodedSize, partBegin, partEnd, firstBytes: first.length }) || file.segments[0].decodedBytes !== first.length) return null;
+    resumeSegments.set(file, 0, first);
+    if (settings.usenetHost) playbackPersistence.setSegment(file, 0, settings, first);
+    settings.onOpeningArticle?.(first);
     // STAT only proves existence. Read real bodies at startup and across the file.
     const indexes = [...new Set([1, Math.floor(file.segments.length / 4), Math.floor(file.segments.length / 2), Math.floor(file.segments.length * 3 / 4), file.segments.length - 1])].filter(index => index > 0 && index < file.segments.length);
     let headerClient = client;
@@ -473,17 +476,14 @@ export async function postedFileAvailable(file, settings, connect = connectNntp)
     });
     clientClosed = true; // Ownership passes to the loader (or the unused-client cleanup).
     try {
-      const checks = await Promise.allSettled(indexes.map(index => loader.load(file.segments[index], index)));
+      // Share in-flight reads as well as completed bytes with the live probe.
+      const checks = await Promise.allSettled(indexes.map(index => resumeSegments.load(file, index, async () => {
+        const bytes = await loader.load(file.segments[index], index);
+        if (settings.usenetHost) playbackPersistence.setSegment(file, index, settings, bytes);
+        return bytes;
+      })));
       const failed = checks.find(check => check.status === 'rejected');
       if (failed) throw failed.reason;
-      // Availability already paid for these validated bodies. Keep them for
-      // the source probe and seek, especially the header and container index.
-      resumeSegments.set(file, 0, first);
-      if (settings.usenetHost) playbackPersistence.setSegment(file, 0, settings, first);
-      checks.forEach((check, index) => {
-        resumeSegments.set(file, indexes[index], check.value);
-        if (settings.usenetHost) playbackPersistence.setSegment(file, indexes[index], settings, check.value);
-      });
     } finally { await loader.close(); headerClient?.close(); }
     return first;
   } finally { if (!clientClosed) client.close(); }
@@ -1437,11 +1437,12 @@ function torrentMatroskaInput(job, input) {
 }
 
 const playbackInspections = createValidatedPreparationCache();
-function playbackInspection(job, settings, input) {
+const SHORT_OPENING_SECONDS = 6;
+function playbackInspection(job, settings, input, shortOpening = false) {
   settings.signal?.throwIfAborted();
   const source = ['cached-convert', 'cached'].includes(job.mode) ? job : job.torrentSource || job.file;
   const scope = playbackScope(settings);
-  return playbackInspections.get(source, scope, async publish => {
+  return playbackInspections.get(source, shortOpening ? `${scope}:short-opening` : scope, async publish => {
       const persistent = job.mode !== 'cached-convert' && !job.progressiveArchive && !job.torrentSource && settings.usenetHost;
       const saved = persistent && await playbackPersistence.getProbe(source, settings).catch(() => null);
       if (saved && Array.isArray(saved.tracks) && (saved.audioIndex === null || Number.isInteger(saved.audioIndex) && saved.audioIndex >= 0) && Number.isFinite(saved.duration) && saved.duration >= 0) { publish(saved); return saved; }
@@ -1454,6 +1455,7 @@ function playbackInspection(job, settings, input) {
       const stored = storedHealthy() ? await playbackPersistence.getArchiveProbe(archives, settings, archiveSource.layout).catch(() => null) : null;
       settings.signal?.throwIfAborted();
       if (settings.preflight && job.torrentSource) setJob(job, 'selecting', 'Opening torrent metadata…', 45);
+      const started = performance.now();
       jobEvent(job, 'metadata-start', 'Reading source audio and duration metadata.');
       const inputOptions = torrentMatroskaInput(job, input) || job.progressiveArchive && !job.archiveSource?.complete && !job.archiveSource?.randomAccess ? ['-seekable', '0'] : [];
       const readTimeout = settings.preflight && job.torrentSource ? '20000000' : '15000000';
@@ -1461,22 +1463,38 @@ function playbackInspection(job, settings, input) {
       // metadata and opening packets together instead of reopening the source.
       // Other paths retain early metadata publication for speculative encoding.
       const combined = settings.repairVideoTimeline || settings.preflight && job.torrentSource;
-      const inspect = combined => probePlaybackSource({
+      const inspect = (combined, openingSeconds) => probePlaybackSource({
         input, execute: args => runPlaybackProbe(job, settings, args), signal: settings.signal,
-        readTimeout, inputOptions, combined, scope,
+        readTimeout, inputOptions, combined, scope, openingSeconds,
         source: !job.progressiveArchive && !job.torrentSource ? job.file : undefined,
         archives: job.progressiveArchive ? progressiveArchiveVolumes(job.archives || []) : undefined,
         archiveSource: job.progressiveArchive ? job.archiveSource : undefined
       });
-      const probe = stored ? null : await inspect(combined);
+      let probe, shortened = false;
+      if (shortOpening) {
+        try {
+          probe = await inspect(true, SHORT_OPENING_SECONDS);
+          const video = probe.streams?.find(stream => stream.codec_type === 'video');
+          const audio = preferredAudioStream(probe.streams || [], settings.untaggedAudioTrack);
+          const coversOpening = index => index != null
+            && probe.packets?.some(packet => packet.stream_index === index && Number(packet.dts_time) <= 1)
+            && probe.packets.some(packet => packet.stream_index === index && Number(packet.dts_time) >= SHORT_OPENING_SECONDS - 1);
+          shortened = video?.codec_name === 'h264' && Number(probe.format?.duration) >= 20
+            && coversOpening(video.index) && coversOpening(audio) && !playbackTimelineIssue(probe.packets, video.index, audio);
+        } catch { settings.signal?.throwIfAborted(); }
+      }
+      if (!stored && !shortened) probe = await inspect(combined);
       const video = probe?.streams?.find(stream => stream.codec_type === 'video');
       const videoIndex = stored ? stored.videoIndex : video?.index;
       const metadata = stored ? { ...stored } : { tracks: playbackTracks(probe.streams), audioIndex: preferredAudioStream(probe.streams || [], settings.untaggedAudioTrack), duration: Number.isFinite(Number(probe.format?.duration)) ? Math.max(0, Number(probe.format.duration)) : 0, videoFrameRate: frameRate(video), videoCodec: video?.codec_name || null, videoPixelFormat: video?.pix_fmt || null, videoIndex };
       // A metadata hit never stands in for a fresh packet/timeline check.
       delete metadata.repairVideoFrameRate;
       if (stored) jobEvent(job, 'archive-probe-reused', 'Reused verified audio and duration metadata; checking fresh opening packets.');
+      if (shortened) metadata.shortOpening = true;
       publish(metadata);
-      jobEvent(job, 'metadata-ready', 'Source audio and duration identified.');
+      jobEvent(job, 'metadata-ready', 'Source audio and duration identified.', { elapsedMs: Math.round(performance.now() - started),
+        combined: Boolean(combined && !stored), ...(shortened ? { openingSeconds: SHORT_OPENING_SECONDS } : {}) });
+      if (shortened) return metadata;
       if (settings.preflight && job.torrentSource) setJob(job, 'selecting', 'Checking torrent audio and video timeline…', 48);
       const timeline = combined && !stored ? probe : await inspect(true);
       const issue = playbackTimelineIssue(timeline.packets || [], videoIndex, metadata.audioIndex);
@@ -1507,7 +1525,10 @@ export async function startHlsConversion(job, settings, start, directory, onProg
     rangeSource = !cached ? await openPostedRangeServer(job, settings, undefined, { forwardSeek }) : null;
     if (!cached && !rangeSource) throw new Error('This release lacks the byte layout required for segmented playback. Try preparing a downloaded copy.');
     const input = cached ? job.sourcePath || job.path : rangeSource.url;
-    const inspection = getInspection(job, settings, input);
+    const shortOpening = settings.preflight && settings.repairVideoTimeline && !settings.frameInterpolation && !cached
+      && !job.torrentSource && !job.progressiveArchive && !job.nextPreparation && start === 0 && audioTrack === undefined
+      && job.media?.type === 'movie' && requestedStrategy === 'remux' && videoType(job.file.subject) === 'video/x-matroska';
+    const inspection = getInspection(job, settings, input, shortOpening);
     const [metadata, pacing] = await withPlaybackSignal(Promise.all([inspection.metadata, getPacing(growing && !forwardSeek ? start : 0)]), settings.signal);
     // Torrent preflight completes both bounded probes before segment startup.
     // Ordinary playback retains speculative conversion unless repair needs the timeline.
@@ -1579,11 +1600,26 @@ export async function startHlsConversion(job, settings, start, directory, onProg
     settings.signal?.throwIfAborted();
     producer = await startHlsProducer(args, rangeSource, Math.max(0, metadata.duration - start), settings.signal, {
       foreground: !job.nextPreparation,
-      ...(job.progressiveArchive ? { frameRate: metadata.videoFrameRate, start,
+      ...(job.progressiveArchive || metadata.shortOpening ? { frameRate: metadata.videoFrameRate, start,
         onTimelineGap: error => rejectPlaybackSource(job, settings, release, releaseKey, error) } : {})
     });
     producer.interpolated = interpolate;
-    jobEvent(job, 'encoding-start', 'Preparing the first playback segments.', { start });
+    if (metadata.shortOpening) producer.verifyOpening = async signal => {
+      const reviewSettings = { ...settings, signal: AbortSignal.any([signal, AbortSignal.timeout(30000)]) };
+      // Use another local range endpoint, but reuse the same article cache.
+      // The producer can finish or close its own endpoint during this check.
+      let source;
+      try {
+        reviewSettings.signal.throwIfAborted();
+        source = await openPostedRangeServer(job, reviewSettings);
+        const full = await withPlaybackSignal(getInspection(job, reviewSettings, source.url).validated, reviewSettings.signal);
+        if (full.repairVideoFrameRate) throw Object.assign(new Error('The source needs timeline repair. Trying another release.'), { code: 'INVALID_MEDIA_TIMELINE' });
+      } catch (error) {
+        if (!signal.aborted) rejectPlaybackSource(job, settings, release, releaseKey, error);
+        throw error;
+      } finally { await source?.close(); }
+    };
+    jobEvent(job, 'encoding-start', 'Preparing the first playback segments.', { start, admissionMs: producer.admissionMs });
     onProgress(1);
     // Encoding may run while we check the timeline. No playlist/session is
     // returned until the full existing validation has passed.
@@ -1660,8 +1696,8 @@ export function assertPlayableHlsOpening(streams = []) {
   }
 }
 
-export async function preflightLiveCandidate(job, settings, start = 0, { sessionFactory = createHlsSession, convert = startHlsConversion, inspect = async (directory, signal) => JSON.parse(await runOutput('ffprobe', ['-v', 'error', '-show_entries', 'stream=codec_type,start_time', '-of', 'json', join(directory, 'index.m3u8')], undefined, AbortSignal.any([signal, AbortSignal.timeout(5000)]) )).streams, wait = (ms, signal) => delay(ms, undefined, { signal }), now = () => performance.now(), firstSegmentMs = 8000, timeoutMs = 45000 } = {}) {
-  const retained = await takeRetainedHlsSession(job, settings, start);
+export async function preflightLiveCandidate(job, settings, start = 0, { sessionFactory = createHlsSession, convert = startHlsConversion, inspect = async (directory, signal) => JSON.parse(await runOutput('ffprobe', ['-v', 'error', '-show_entries', 'stream=codec_type,start_time', '-of', 'json', join(directory, 'index.m3u8')], undefined, AbortSignal.any([signal, AbortSignal.timeout(5000)]) )).streams, wait = (ms, signal) => delay(ms, undefined, { signal }), now = () => performance.now(), firstSegmentMs = 8000, timeoutMs = 45000, availability } = {}) {
+  const retained = availability ? null : await takeRetainedHlsSession(job, settings, start);
   if (retained) return retained;
   if (sessionFactory === createHlsSession && !job.nextPreparation) await makeHlsRoom();
   const id = randomUUID();
@@ -1672,6 +1708,7 @@ export async function preflightLiveCandidate(job, settings, start = 0, { session
   const signal = settings.signal ? AbortSignal.any([settings.signal, controller.signal]) : controller.signal;
   let session;
   try {
+    void availability?.catch(error => controller.abort(error));
     signal.throwIfAborted();
     const opening = sessionFactory({ root: PLAYBACK_CACHE_ROOT, signal, produce: directory => convert(job, { ...settings, signal, preflight: true }, start, directory),
       ...(job.nextPreparation ? { idleMs: NEXT_PREPARATION_MS } : {}),
@@ -1747,6 +1784,7 @@ export async function preflightLiveCandidate(job, settings, start = 0, { session
         }
       }
     }
+    if (availability) await withPlaybackSignal(availability, signal);
     signal.throwIfAborted();
     clearTimeout(timeout);
     Object.assign(entry, { session, validated: true,
@@ -1760,7 +1798,9 @@ export async function preflightLiveCandidate(job, settings, start = 0, { session
   } finally { clearTimeout(timeout); removeCancelHandler(); }
 }
 async function startHlsProducer(args, rangeSource, expectedDuration = 0, signal, { frameRate, start = 0, onTimelineGap, foreground = true } = {}) {
+  const queued = performance.now();
   const release = await conversionAdmission.acquire({ foreground, signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(30000)]) : AbortSignal.timeout(30000) });
+  const admissionMs = Math.round(performance.now() - queued);
   const child = spawn('ffmpeg', ['-progress', 'pipe:3', ...args], { stdio: ['pipe', 'pipe', 'pipe', 'pipe'] });
   let stderr = '', closed = false, paused = false, outputPosition = 0, progress = '', reportedFrame = null, reportedPosition = null, timelineError = null;
   let resolveFirstVideoFrame, started = false;
@@ -1812,7 +1852,7 @@ async function startHlsProducer(args, rangeSource, expectedDuration = 0, signal,
     if (!started && !closed) throw Object.assign(new Error('Video conversion produced no video frames.'), { code: 'VIDEO_CONVERTER_STARTUP' });
   })]);
   void firstVideoFrame.catch(() => {});
-  return { completion, firstVideoFrame, expectedDuration, position: () => outputPosition, setPaused(value) {
+  return { completion, firstVideoFrame, expectedDuration, admissionMs, position: () => outputPosition, setPaused(value) {
     if (closed || process.platform === 'win32' || paused === value || child.exitCode !== null) return;
     if (child.kill(value ? 'SIGSTOP' : 'SIGCONT')) paused = value;
   }, async stop() { closed = true; if (paused) child.kill('SIGCONT'); stopConversion(child); await completion.catch(() => {}); } };
@@ -1997,10 +2037,16 @@ export async function findReleases(settings, media, includeYear = true, { reques
   if (episodic && includeYear && ranked.length <= 1) ranked = rank([...candidates, ...await fallbackSearch(extraTitles, 'search')], selection);
   return ranked;
 }
-async function loadNzb(release, settings, signal) {
+async function loadNzb(release, settings, signal, onTiming) {
   const target = new URL(release.nzbUrl); if (!target.searchParams.has('apikey')) target.searchParams.set('apikey', settings.indexerKey);
-  const reply = await fetch(target, { signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(20000)]) : AbortSignal.timeout(20000) }); if (!reply.ok) throw new Error(`Indexer returned HTTP ${reply.status} while loading an NZB.`);
-  const nzb = await reply.text(); if (!/<nzb[\s>]/i.test(nzb)) throw new Error(indexerError(nzb)); return nzb;
+  const started = onTiming ? performance.now() : 0;
+  const reply = await fetch(target, { signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(20000)]) : AbortSignal.timeout(20000) });
+  const headersAt = onTiming ? performance.now() : 0;
+  if (!reply.ok) throw new Error(`Indexer returned HTTP ${reply.status} while loading an NZB.`);
+  const nzb = await reply.text();
+  onTiming?.({ headersMs: Math.round(headersAt - started), bodyMs: Math.round(performance.now() - headersAt) });
+  if (!/<nzb[\s>]/i.test(nzb)) throw new Error(indexerError(nzb));
+  return nzb;
 }
 async function probeObfuscatedNzb(nzb, settings) {
   const files = nzbFiles(nzb).filter(file => file.segments.length), resolved = new Map(), client = await connectNntp(settings);
@@ -2430,16 +2476,23 @@ export async function preparePlayback(job, settings, { search = findReleases, lo
       const code = terminalArchiveCode(error);
       if (identity && code) await health.reject(settings, job.media, identity, code);
     };
-    const checkDirect = (direct, identity, signal) => {
+    const checkDirect = (direct, identity, signal, onOpeningArticle) => {
+      const queued = performance.now();
       const previous = articleChecks.get(identity);
       const checking = (async () => {
         await previous;
         signal?.throwIfAborted();
         await assertArticleSetAvailable(identity);
         try {
-          return await checkLimit(() => {
+          return await checkLimit(async () => {
             signal?.throwIfAborted();
-            return check(direct, { ...settings, signal });
+            const started = performance.now();
+            const result = await check(direct, { ...settings, signal, onOpeningArticle: onOpeningArticle
+              && (first => onOpeningArticle(first, Math.round(performance.now() - started))) });
+            if (onOpeningArticle) jobEvent(job, 'release-articles-checked', 'Direct-media article checks completed.', {
+              queueMs: Math.round(started - queued), elapsedMs: Math.round(performance.now() - started)
+            });
+            return result;
           });
         } catch (error) { await rememberMissingArticles(identity, error); throw error; }
       })();
@@ -2448,18 +2501,35 @@ export async function preparePlayback(job, settings, { search = findReleases, lo
       void settled.then(() => { if (articleChecks.get(identity) === settled) articleChecks.delete(identity); });
       return checking;
     };
-    const describe = async (release, signal) => {
+    const directNzbs = new Map();
+    const describe = async (release, signal, directCandidate) => {
       const combined = settings.signal ? AbortSignal.any([signal, settings.signal]) : signal;
-      const nzb = await descriptionLimit(async () => {
+      const measure = directCandidate && settings.playbackDiagnostics;
+      const { nzb, elapsedMs, transfer } = directNzbs.get(release) || await descriptionLimit(async () => {
         combined.throwIfAborted();
-        const started = performance.now(), result = await load(release, settings, combined);
-        providerHints?.record(releaseIdentity(release), { elapsedMs: performance.now() - started });
-        return result;
+        let transfer;
+        const started = performance.now(), result = await load(release, settings, combined, measure ? timing => { transfer = timing; } : undefined);
+        combined.throwIfAborted();
+        const elapsedMs = Math.round(performance.now() - started);
+        providerHints?.record(releaseIdentity(release), { elapsedMs });
+        return { nzb: result, elapsedMs, transfer };
       });
       const files = nzbFiles(nzb), direct = videosFrom(files)[0], archives = archivesFrom(files);
       const progressiveVolumes = !direct && archives.length ? progressiveArchiveVolumes(archives) : null;
       if (!direct && archives.length) rememberArchive(release, progressiveVolumes);
       const articleSet = articleSetIdentity(direct ? [direct] : archives);
+      if (directCandidate) {
+        const strategy = direct && playbackStrategy(direct.subject, release.title);
+        const standalone = strategy === 'raw' || strategy === 'remux';
+        if (measure) jobEvent(job, 'release-nzb-ready', 'Shortlisted NZB fetched and inspected.', {
+          candidate: directCandidate, release: release.title, elapsedMs, ...transfer, standalone
+        });
+        if (!standalone) {
+          directNzbs.set(release, { nzb, elapsedMs });
+          return null;
+        }
+        return { nzb, direct, archives, articleSet, elapsedMs };
+      }
       const firstSegment = direct ? await checkDirect(direct, articleSet, combined) : null;
       if (firstSegment) providerHints?.record(releaseIdentity(release), { available: true });
       let archiveKind = 'unknown', prefetchedArchiveHeader = null;
@@ -2510,9 +2580,38 @@ export async function preparePlayback(job, settings, { search = findReleases, lo
       return { nzb, direct, archives, firstSegment, articleSet, archiveHeader: prefetchedArchiveHeader,
         streamingReadiness: direct && firstSegment ? 0 : archiveKind === 'stored' ? 1 : archiveKind === 'extract' ? 2 : 3 };
     };
-    // Exhaust the bounded search results before paying for a full archive download.
-    let downloadChoice = savedDownloadChoice;
-    for await (const description of prefetchReleaseDescriptions(releases, describe, 6,
+    // Keep the unfiltered ranking as fallback without asking the indexer again.
+    const directIndices = [];
+    if (automaticForeground && !settings.frameInterpolation && !job.nextPreparation && !job.downloadReplacement) {
+      for (let i = 0; i < releases.length && directIndices.length < 3; i++) {
+        if (likelyDirectRelease(releases[i], job.media, knownArchive(releases[i]))) directIndices.push(i);
+      }
+    }
+    async function* candidates() {
+      const tried = new Set();
+      if (directIndices.length) {
+        const originalDirect = index => candidateIndices[directIndices[index]];
+        for await (const result of prefetchReleaseDescriptions(directIndices,
+          (index, signal) => describe(releases[index], signal, candidateIndices[index] + 1), 3, undefined, undefined, {
+            deferSlow: true,
+            readinessKey: index => equivalentPreference(releases[index]),
+            isReady: Boolean,
+            onDeferred: (preferred, replacement) => {
+              markReleaseSelection(job, originalDirect(preferred), 'deferred', 'NZB exceeded its 1.5-second grace; trying a ready equivalent first.');
+              jobEvent(job, 'release-nzb-deferred', 'Trying a ready standalone NZB while the preferred fetch remains available as fallback.', {
+                candidate: originalDirect(preferred) + 1, replacement: originalDirect(replacement) + 1
+              });
+            }
+          })) {
+          if (!result.value && !result.error) continue;
+          const index = directIndices[result.index];
+          tried.add(index);
+          yield { ...result, index, directFirst: true };
+        }
+      }
+      const fallback = releases.flatMap((_, index) => tried.has(index) ? [] : [index]);
+      const original = index => candidateIndices[fallback[index]];
+      for await (const result of prefetchReleaseDescriptions(fallback.map(i => releases[i]), describe, 6,
       release => `${englishAudioRelease(release) ? 'english' : 'unverified'}:${Number(automaticForeground && releaseUpscaled(release.title))}:${releasePlaybackTier(release, knownArchive(release))}`,
       release => !job.manualRelease && !settings.manualReleaseSelection && (missingArchiveProbes.get(releaseResolution(release)) || 0) >= 4, {
         deferSlow: automaticForeground,
@@ -2523,18 +2622,22 @@ export async function preparePlayback(job, settings, { search = findReleases, lo
           && alternative.firstSegment && playbackStrategy(alternative.direct.subject, standalone.title) === 'remux'
           && comparableStandalone(archive, standalone, job.media),
         onReadinessPreferred: (preferred, replacement) => {
-          markReleaseSelection(job, candidateIndices[preferred], 'deferred', 'An already checked source needs less playback preparation.');
+          markReleaseSelection(job, original(preferred), 'deferred', 'An already checked source needs less playback preparation.');
           jobEvent(job, 'release-readiness-preferred', 'Trying an already checked source with less startup work.', {
-            candidate: candidateIndices[preferred] + 1, replacement: candidateIndices[replacement] + 1
+            candidate: original(preferred) + 1, replacement: original(replacement) + 1
           });
         },
         onDeferred: (preferred, replacement) => {
-          markReleaseSelection(job, candidateIndices[preferred], 'deferred', 'Source description exceeded its 1.5-second grace; trying a ready equivalent first.');
+          markReleaseSelection(job, original(preferred), 'deferred', 'Source description exceeded its 1.5-second grace; trying a ready equivalent first.');
           jobEvent(job, 'release-description-deferred', 'Trying a prepared equivalent while a slow source description remains available as fallback.', {
-            candidate: candidateIndices[preferred] + 1, replacement: candidateIndices[replacement] + 1
+            candidate: original(preferred) + 1, replacement: original(replacement) + 1
           });
         }
-      })) {
+      })) yield { ...result, index: fallback[result.index] };
+    }
+    // Exhaust the bounded search results before paying for a full archive download.
+    let downloadChoice = savedDownloadChoice;
+    for await (const description of candidates()) {
       const i = description.index;
       throwIfDownloadCancelled(job);
       settings.signal?.throwIfAborted();
@@ -2545,7 +2648,8 @@ export async function preparePlayback(job, settings, { search = findReleases, lo
       const candidateIndex = candidateIndices[i];
       setJob(job, 'selecting', `Checking release ${i + 1} of ${releases.length}…`, 5 + Math.floor(i / releases.length * 36));
       markReleaseSelection(job, candidateIndex, 'checking', 'Inspecting NZB and provider availability.');
-      jobEvent(job, 'release-check', release.title, { candidate: i + 1 });
+      jobEvent(job, 'release-check', release.title, { candidate: candidateIndex + 1,
+        ...(description.directFirst ? { directFirst: true, nzbMs: description.value?.elapsedMs } : {}) });
       let articleSet = description.value?.articleSet || description.error?.articleSet;
       try {
         if (description.error) throw description.error;
@@ -2560,15 +2664,37 @@ export async function preparePlayback(job, settings, { search = findReleases, lo
         }
         if (direct) {
           setJob(job, 'selecting', 'Checking media availability…', 45);
-          const firstSegment = direct === checkedDirect ? checkedFirst : await checkDirect(direct, articleSet, settings.signal);
+          const strategy = playbackStrategy(direct.subject, release.title);
+          const useSource = first => Object.assign(job, { file: direct, release: release.title, releaseKey: releaseIdentity(release), strategy, prefetchedSegments: new Map([[0, first]]) });
+          let opening;
+          let firstSegment = checkedFirst;
+          if (description.directFirst) {
+            const availability = checkDirect(direct, articleSet, settings.signal, (first, elapsedMs) => {
+              jobEvent(job, 'release-opening-article', 'Validated the first Usenet article.', { elapsedMs });
+              if (!preflight || strategy !== 'remux') return;
+              useSource(first);
+              opening = configurePlaybackAcceleration(job, strategy, false)
+                .then(() => preflight(job, settings, job.selectionStart || 0, { availability }));
+              void opening.catch(() => {});
+            });
+            try { firstSegment = await availability; }
+            catch (error) {
+              await opening?.catch(() => {});
+              throw error;
+            }
+            if (firstSegment) providerHints?.record(releaseIdentity(release), { available: true });
+          } else if (direct !== checkedDirect) {
+            firstSegment = await checkDirect(direct, articleSet, settings.signal);
+          }
           if (!firstSegment) {
             markReleaseSelection(job, candidateIndex, 'rejected', 'Required articles are unavailable or the video data is invalid.');
             jobEvent(job, 'release-rejected', 'Required articles are unavailable or the video data is invalid.', { release: release.title });
             continue;
           }
-          const strategy = playbackStrategy(direct.subject, release.title);
-          Object.assign(job, { file: direct, release: release.title, releaseKey: releaseIdentity(release), strategy, prefetchedSegments: new Map([[0, firstSegment]]) });
-          await configurePlaybackAcceleration(job, strategy, releaseDynamicRange(release) !== 'sdr');
+          if (!opening) {
+            useSource(firstSegment);
+            await configurePlaybackAcceleration(job, strategy, releaseDynamicRange(release) !== 'sdr');
+          }
           if (!needsEnglishTrack && (job.offlineDownload || job.downloadReplacement)) {
             markReleaseSelection(job, candidateIndex, 'checking', 'Downloading a playable copy.');
             await cache(job, settings);
@@ -2577,7 +2703,7 @@ export async function preparePlayback(job, settings, { search = findReleases, lo
           }
           const liveCheck = preflight && (strategy !== 'raw' || needsEnglishTrack);
           if (liveCheck) {
-            try { job.preparedSession = await preflight(job, settings, job.selectionStart || 0); }
+            try { job.preparedSession = await (opening || preflight(job, settings, job.selectionStart || 0)); }
             catch (error) {
               if (isDownloadCancelled(job, error) || error.code === 'PLAYBACK_BUSY') throw error;
               if (error.code === 'INVALID_MEDIA_TIMELINE' || error.code === 'INVALID_MEDIA_DURATION') {

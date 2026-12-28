@@ -19,9 +19,15 @@ With autoplay off or manual release selection enabled, playback stays on demand.
 Watchhouse ranks Usenet and torrent releases automatically, favouring compatible
 video that can start sooner. Explicit upscales and known archives rank lower
 rather than being hidden. Archive layouts learned during normal Usenet playback
-inform future searches without extra indexer requests. If a release turns out
-to be an archive, an already-checked standalone video of the same resolution
-that doesn't need re-encoding can play first.
+inform future searches without extra indexer requests. On Play, Watchhouse
+first inspects up to three likely standalone releases that don't need video
+re-encoding. If none pass the startup checks, it falls back to the rest of the
+same search. Posters don't trigger an indexer search or download in advance.
+If the top NZB is still loading after 1.5 seconds, a ready standalone release
+of equivalent quality can go first without another indexer request.
+For standalone H.264 MKV movies with timeline repair enabled, a clean short
+opening check can start playback before the full timeline check finishes.
+A gap found during playback rejects the source so Watchhouse can try another.
 There are no quality presets or resolution limits to configure. In Settings,
 enable **Choose releases manually** to see ranked results and pick a release yourself.
 

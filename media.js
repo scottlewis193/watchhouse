@@ -261,6 +261,12 @@ export function releasePlaybackTier(release, knownArchive) {
   return playbackStrategy(subject, title) === 'remux' ? 0 : 1;
 }
 
+export function likelyDirectRelease(release, media, knownArchive) {
+  return (!media.season || !media.episode || releaseEpisodeTier(release.title, media) === 0)
+    && englishAudioRelease(release) && !releaseUpscaled(release.title) && qualitySource(release) !== 7
+    && qualityBitrateTier(release, media) <= 1 && releasePlaybackTier(release, knownArchive) === 0;
+}
+
 function releasePreference(release, media, { manualReleaseSelection = false, allowUnverifiedAnimeAudio = false, knownArchive }) {
   const episode = media.season && media.episode ? releaseEpisodeTier(release.title, media) : 0;
   const source = qualitySource(release);
