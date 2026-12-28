@@ -126,25 +126,75 @@ function archivePlanManifest(plan) {
 // Direct-source metadata has no age/count eviction; archive records and video bytes remain bounded.
 // Torrent metadata may contain private tracker URLs. Records are owner-only.
 export function createPlaybackPersistence(root, { maximumBytes = 512 * 1024 * 1024, now = Date.now } = {}) {
-  const recordsPath = join(root, 'records.json'), bytesRoot = join(root, 'articles');
-  let records, initialized, bytesInitialized, recordWrites = Promise.resolve(), byteWrites = Promise.resolve(), queuedBytes = 0, size = 0;
-  const articles = new Map(), pending = new Map();
+  const legacyPath = join(root, 'records.json'), recordsRoot = join(root, 'records-v3'), bytesRoot = join(root, 'articles');
+  let initialized, bytesInitialized, recordWrites = Promise.resolve(), byteWrites = Promise.resolve(), queuedBytes = 0, size = 0;
+  const records = new Map(), articles = new Map(), pending = new Map();
+  let dirty = new Set();
+  const recordFilename = key => `${digest(key)}.json`;
+  const readJson = path => readFile(path, 'utf8').then(JSON.parse).catch(error => {
+    if (error.code !== 'ENOENT' && !(error instanceof SyntaxError)) throw error;
+    return null;
+  });
+  function loadRecord(entry, filename) {
+    if (!Array.isArray(entry) || entry.length !== 2 || typeof entry[0] !== 'string'
+        || !entry[1]?.value || typeof entry[1].value !== 'object') return;
+    const [key, { value }] = entry;
+    if (!filename || recordFilename(key) === filename) records.set(key, { value });
+  }
   const initialize = () => initialized ||= (async () => {
-    const data = await readFile(recordsPath, 'utf8').then(JSON.parse).catch(() => ({}));
-    records = new Map([1, 2].includes(data?.version) && Array.isArray(data.records) ? data.records.filter(entry => Array.isArray(entry) && entry.length === 2 && typeof entry[0] === 'string') : []);
-    for (const [key, entry] of records) {
-      if (!entry?.value || typeof entry.value !== 'object') records.delete(key);
-      else records.set(key, { value: entry.value });
-    }
-  })();
-  const flush = () => {
-    recordWrites = recordWrites.catch(() => {}).then(async () => {
-      await mkdir(root, { recursive: true });
-      const temporary = `${recordsPath}.${randomUUID()}.pending`;
+    const files = await readdir(recordsRoot).catch(error => {
+      if (error.code !== 'ENOENT') throw error;
+      return null;
+    });
+    if (files) {
+      for (const filename of files) {
+        if (/^[a-f0-9]{64}\.json$/.test(filename)) loadRecord(await readJson(join(recordsRoot, filename)), filename);
+      }
+    } else {
+      const data = await readJson(legacyPath);
+      if ([1, 2].includes(data?.version) && Array.isArray(data.records)) {
+        for (const entry of data.records) loadRecord(entry);
+      }
+      // Publish the new cache only once every legacy record is written.
+      const staging = `${recordsRoot}.pending`;
+      await rm(staging, { recursive: true, force: true });
+      await mkdir(staging, { recursive: true, mode: 0o700 });
       try {
-        await writeFile(temporary, JSON.stringify({ version: 2, records: [...records] }), { mode: 0o600 });
-        await rename(temporary, recordsPath);
-      } finally { await rm(temporary, { force: true }).catch(() => {}); }
+        for (const [key, entry] of records) {
+          await writeFile(join(staging, recordFilename(key)), JSON.stringify([key, entry]), { mode: 0o600 });
+        }
+        await rename(staging, recordsRoot);
+      } finally { await rm(staging, { recursive: true, force: true }).catch(() => {}); }
+    }
+    await rm(legacyPath, { force: true });
+  })();
+  function putRecord(key, value) {
+    records.set(key, { value });
+    dirty.add(key);
+  }
+  function removeRecord(key) {
+    if (records.delete(key)) dirty.add(key);
+  }
+  const flush = () => {
+    if (!dirty.size) return recordWrites;
+    const keys = dirty;
+    dirty = new Set();
+    recordWrites = recordWrites.catch(() => {}).then(async () => {
+      for (const key of keys) {
+        const path = join(recordsRoot, recordFilename(key)), entry = records.get(key);
+        if (!entry) {
+          await rm(path, { force: true });
+          continue;
+        }
+        const temporary = `${path}.${randomUUID()}.pending`;
+        try {
+          await writeFile(temporary, JSON.stringify([key, entry]), { mode: 0o600 });
+          await rename(temporary, path);
+        } finally { await rm(temporary, { force: true }).catch(() => {}); }
+      }
+    }).catch(error => {
+      for (const key of keys) dirty.add(key);
+      throw error;
     });
     return recordWrites;
   };
@@ -155,7 +205,7 @@ export function createPlaybackPersistence(root, { maximumBytes = 512 * 1024 * 10
   }
   async function setRecord(key, value) {
     await initialize();
-    records.set(key, { value });
+    putRecord(key, value);
     await flush();
   }
   async function removeArticle(key) {
@@ -185,11 +235,11 @@ export function createPlaybackPersistence(root, { maximumBytes = 512 * 1024 * 10
     const layouts = [];
     for (const [key, entry] of records) {
       if (!key.startsWith(prefix)) continue;
-      if (!(entry.value.expires > now())) records.delete(key);
+      if (!(entry.value.expires > now())) removeRecord(key);
       else layouts.push([key, entry.value.at]);
     }
     layouts.sort((a, b) => a[1] - b[1]);
-    while (layouts.length > 128) records.delete(layouts.shift()[0]);
+    while (layouts.length > 128) removeRecord(layouts.shift()[0]);
   };
   return {
     async getArchiveProbe(archives, settings, layout) {
@@ -200,7 +250,7 @@ export function createPlaybackPersistence(root, { maximumBytes = 512 * 1024 * 10
       if (value.version !== archiveProbeVersion || !Number.isFinite(value.at) || value.at > now() || !Number.isFinite(value.expires)
         || !(Math.min(value.expires, value.at + playbackRetention(settings)) > now())
         || !metadata || value.checksum !== digest(JSON.stringify([key, value.metadata]))) {
-        records.delete(key); await flush(); return null;
+        removeRecord(key); await flush(); return null;
       }
       return metadata;
     },
@@ -210,10 +260,10 @@ export function createPlaybackPersistence(root, { maximumBytes = 512 * 1024 * 10
       if (!saved) return;
       await initialize();
       const at = now(), key = archiveProbeKey(archives, settings, layout);
-      records.set(key, { value: {
+      putRecord(key, {
         version: archiveProbeVersion, at, expires: at + playbackRetention(settings), metadata: saved,
         checksum: digest(JSON.stringify([key, saved])), media: media ? digest(offlineMediaKey(media)) : null
-      } });
+      });
       trimArchiveRecords('archive-probe:'); await flush();
     },
     async getArchiveLayout(archives, settings) {
@@ -221,7 +271,7 @@ export function createPlaybackPersistence(root, { maximumBytes = 512 * 1024 * 10
       if (!value) return null;
       if (value.version !== 1 || !Number.isFinite(value.at) || !(Math.min(value.expires, value.at + playbackRetention(settings)) > now())
         || !validArchiveLayout(value.layout) || value.checksum !== digest(JSON.stringify(value.layout))) {
-        records.delete(key); await flush(); return null;
+        removeRecord(key); await flush(); return null;
       }
       return value.layout;
     },
@@ -229,17 +279,17 @@ export function createPlaybackPersistence(root, { maximumBytes = 512 * 1024 * 10
       if (!validArchiveLayout(layout)) return;
       await initialize();
       const mapping = structuredClone(layout), at = now();
-      records.set(archiveLayoutKey(archives, settings), { value: {
+      putRecord(archiveLayoutKey(archives, settings), {
         version: 1, at, expires: at + playbackRetention(settings), layout: mapping,
         checksum: digest(JSON.stringify(mapping)), media: media ? digest(offlineMediaKey(media)) : null
-      } });
+      });
       trimArchiveRecords('archive-layout:'); await flush();
     },
     async deleteArchiveLayout(archives, settings) {
       await initialize();
-      records.delete(archiveLayoutKey(archives, settings));
+      removeRecord(archiveLayoutKey(archives, settings));
       const prefix = archiveProbePrefix(archives, settings);
-      for (const key of records.keys()) if (key.startsWith(prefix)) records.delete(key);
+      for (const key of records.keys()) if (key.startsWith(prefix)) removeRecord(key);
       await flush();
     },
     async getReleaseArchives(media, settings) {
@@ -257,7 +307,7 @@ export function createPlaybackPersistence(root, { maximumBytes = 512 * 1024 * 10
       const key = releaseArchivePrefix(media, settings) + digest(releaseKey);
       const at = now(), ttl = playbackRetention(settings), expires = at + ttl, previous = records.get(key)?.value;
       if (previous?.kind === kind && Math.min(previous.expires, previous.at + ttl) > at) return;
-      records.set(key, { value: { releaseKey, kind, at, expires } });
+      putRecord(key, { releaseKey, kind, at, expires });
       trimArchiveRecords('release-archive:');
       await flush();
     },
@@ -271,7 +321,7 @@ export function createPlaybackPersistence(root, { maximumBytes = 512 * 1024 * 10
       if (value.archivePlanVersion !== archivePlanVersion || !manifest || !Number.isFinite(value.at) || value.at > now()
         || !Number.isFinite(value.expires) || !(Math.min(value.expires, value.at + playbackRetention(settings)) > now())
         || value.checksum !== digest(JSON.stringify([key, manifest]))) {
-        records.delete(key); await flush(); return null;
+        removeRecord(key); await flush(); return null;
       }
       return manifest;
     },
@@ -282,18 +332,18 @@ export function createPlaybackPersistence(root, { maximumBytes = 512 * 1024 * 10
         if (!manifest) return;
         await initialize();
         const at = now();
-        records.set(key, { value: {
+        putRecord(key, {
           archivePlanVersion, manifest, at, expires: at + playbackRetention(settings),
           checksum: digest(JSON.stringify([key, manifest]))
-        } });
+        });
         const plans = [];
         for (const [recordKey, entry] of records) {
           if (!recordKey.startsWith('plan:') || !isArchivePlan(entry.value)) continue;
-          if (!(entry.value.expires > at)) records.delete(recordKey);
+          if (!(entry.value.expires > at)) removeRecord(recordKey);
           else plans.push([recordKey, entry.value.at]);
         }
         plans.sort((a, b) => a[1] - b[1]);
-        while (plans.length > 128) records.delete(plans.shift()[0]);
+        while (plans.length > 128) removeRecord(plans.shift()[0]);
         await flush(); return;
       }
       const { file, release, releaseKey, strategy, torrentSource } = plan;
@@ -303,7 +353,7 @@ export function createPlaybackPersistence(root, { maximumBytes = 512 * 1024 * 10
     async deletePlan(media) {
       await initialize();
       const prefix = `plan:${offlineMediaKey(media)}:`;
-      for (const key of records.keys()) if (key.startsWith(prefix)) records.delete(key);
+      for (const key of records.keys()) if (key.startsWith(prefix)) removeRecord(key);
       await flush();
     },
     async deleteMedia(media) {
@@ -316,17 +366,17 @@ export function createPlaybackPersistence(root, { maximumBytes = 512 * 1024 * 10
       const archiveMedia = releaseArchiveMedia(media), releasePrefix = `release-archive:${archiveMedia}:`;
       for (const [key, entry] of records) {
         if (key.startsWith(releasePrefix)
-          || (key.startsWith('archive-layout:') || key.startsWith('archive-probe:')) && entry.value.media === archiveMedia) records.delete(key);
+          || (key.startsWith('archive-layout:') || key.startsWith('archive-probe:')) && entry.value.media === archiveMedia) removeRecord(key);
       }
-      for (const [key, entry] of [...records]) {
+      for (const [key, entry] of records) {
         if (!key.startsWith(prefix)) continue;
         removed++;
         const file = entry?.value?.file;
         if (file?.segments?.length) sources.push({ file, id: scopedPlaybackSourceKey(file, key.slice(prefix.length)) });
-        records.delete(key);
+        removeRecord(key);
       }
       for (const source of sources) {
-        records.delete(`probe:${source.id}`);
+        removeRecord(`probe:${source.id}`);
         for (let index = 0; index < source.file.segments.length; index++) await removeArticle(digest(`${source.id}:${index}`));
       }
       await flush();
@@ -367,7 +417,7 @@ export function createPlaybackPersistence(root, { maximumBytes = 512 * 1024 * 10
       byteWrites = write; pending.set(key, write.catch(() => {}));
       void write.catch(() => {});
     },
-    async flush() { await recordWrites; await byteWrites; },
+    async flush() { await flush(); await byteWrites; },
     async prune(settings) { await initializeBytes(); await byteWrites.catch(() => {}); await trim(playbackRetention(settings)); }
   };
 }

@@ -149,6 +149,9 @@ const playbackPlans = createPlaybackPlanCache({ maximum: 1200 });
 const archiveResumePlans = createArchiveResumeCache();
 const playbackPersistence = createPlaybackPersistence(join(PLAYBACK_CACHE_ROOT, 'resume-v1'));
 const resumeSegments = createSegmentCache();
+const openingArticleBatches = new WeakMap();
+const OPENING_ARTICLE_COUNT = 12;
+const MAX_OPENING_ARTICLE_BYTES = 1024 * 1024;
 const transfers = createTransferCoordinator();
 const nntpPool = createNntpPool(openNntp, { acquire: settings => transfers.acquire(settings) });
 const releaseHealth = createReleaseHealthStore(join(ROOT, 'data', 'release-health.json'));
@@ -449,20 +452,51 @@ async function openNntp(settings) {
   } catch (error) { socket?.destroy(); throw error; }
   finally { detachAbort(); }
 }
+async function readOpeningYenc(client, id, limit = Infinity) {
+  let decodedSize = 0, partBegin = 0, partEnd = 0, partSize = 0, length = 0;
+  const chunks = [];
+  await client.body(id, line => {
+    if (line.startsWith('=ybegin')) decodedSize = Number(line.match(/\bsize=(\d+)/i)?.[1]) || 0;
+    else if (line.startsWith('=ypart')) {
+      partBegin = Number(line.match(/\bbegin=(\d+)/i)?.[1]) || 0;
+      partEnd = Number(line.match(/\bend=(\d+)/i)?.[1]) || 0;
+    } else if (line.startsWith('=yend')) partSize = Number(line.match(/\bsize=(\d+)/i)?.[1]) || 0;
+    else if (!line.startsWith('=y')) {
+      const chunk = decodeYenc(line);
+      length += chunk.length;
+      if (length > limit) throw new Error('Opening article exceeded its byte budget.');
+      chunks.push(chunk);
+    }
+  });
+  return { bytes: Buffer.concat(chunks, length), decodedSize, partBegin, partEnd, partSize };
+}
+
+async function takeOpeningArticle(file, index) {
+  const batch = openingArticleBatches.get(file);
+  if (!batch) return null;
+  const pending = batch.articles[index];
+  batch.articles[index] = null;
+  const article = await pending;
+  if (!article) return null;
+  if (index === 0) {
+    if (article.partBegin !== 1 || article.partEnd !== article.bytes.length || !playableMediaHeader(file.subject, article.bytes)
+      || !Number.isSafeInteger(article.decodedSize) || Math.ceil(article.decodedSize / article.partEnd) !== file.segments.length) return null;
+  } else {
+    const layout = batch.layout ||= postedFileByteLayout(file);
+    if (!layout || article.decodedSize !== layout.total || article.bytes.length !== file.segments[index].decodedBytes
+      || article.partBegin !== layout.offsets[index] + 1 || article.partEnd !== layout.offsets[index + 1]) return null;
+  }
+  batch.reused++;
+  return article;
+}
+
 export async function postedFileAvailable(file, settings, connect = connectNntp) {
   const client = await connect(settings);
   let clientClosed = false;
   try {
-    let header = Buffer.alloc(0), decodedSize = 0, partBegin = 0, partEnd = 0; const chunks = [];
-    await client.body(file.segments[0].id, line => {
-      if (line.startsWith('=ybegin')) decodedSize = Number((line.match(/\bsize=(\d+)/i) || [])[1]) || 0;
-      if (line.startsWith('=ypart')) { partBegin = Number((line.match(/\bbegin=(\d+)/i) || [])[1]) || 0; partEnd = Number((line.match(/\bend=(\d+)/i) || [])[1]) || 0; }
-      if (line.startsWith('=y')) return;
-      const chunk = decodeYenc(line); chunks.push(chunk);
-      if (header.length < 64) header = Buffer.concat([header, chunk]).subarray(0, 64);
-    });
-    if (!playableMediaHeader(file.subject, header)) return null;
-    const first = Buffer.concat(chunks);
+    const { bytes: first, decodedSize, partBegin, partEnd } =
+      await takeOpeningArticle(file, 0) || await readOpeningYenc(client, file.segments[0].id);
+    if (!playableMediaHeader(file.subject, first)) return null;
     if ((partBegin && partBegin !== 1) || !applyYencByteLayout(file, { decodedSize, partBegin, partEnd, firstBytes: first.length }) || file.segments[0].decodedBytes !== first.length) return null;
     resumeSegments.set(file, 0, first);
     if (settings.usenetHost) playbackPersistence.setSegment(file, 0, settings, first);
@@ -478,7 +512,7 @@ export async function postedFileAvailable(file, settings, connect = connectNntp)
     try {
       // Share in-flight reads as well as completed bytes with the live probe.
       const checks = await Promise.allSettled(indexes.map(index => resumeSegments.load(file, index, async () => {
-        const bytes = await loader.load(file.segments[index], index);
+        const bytes = (await takeOpeningArticle(file, index))?.bytes || await loader.load(file.segments[index], index);
         if (settings.usenetHost) playbackPersistence.setSegment(file, index, settings, bytes);
         return bytes;
       })));
@@ -556,14 +590,26 @@ export function applyYencByteLayout(posted, { decodedSize, partBegin = 0, partEn
   posted.segments.forEach((segment, index) => { segment.decodedBytes = Math.min(partSize, Math.max(0, total - index * partSize)); });
   return posted.segments.every(segment => segment.decodedBytes > 0) && posted.segments.reduce((sum, segment) => sum + segment.decodedBytes, 0) === total;
 }
-function nzbFiles(xml) {
-  return [...xml.matchAll(/<file\s+([^>]*)>([\s\S]*?)<\/file>/gi)].map(([, attrs, file]) => ({
-    subject: entityDecode((attrs.match(/\bsubject="([^"]*)"/i) || [, ''])[1]),
-    segments: [...file.matchAll(/<segment\b([^>]*)>([\s\S]*?)<\/segment>/gi)].map(([, segmentAttrs, id]) => {
-      const bytes = Number((segmentAttrs.match(/\bbytes="(\d+)"/i) || [, ''])[1]);
-      return { number: Number((segmentAttrs.match(/\bnumber="(\d+)"/i) || [, ''])[1]), ...(bytes > 0 ? { bytes } : {}), id: entityDecode(id.trim()) };
-    }).filter(segment => segment.number > 0).sort((a, b) => a.number - b.number)
-  }));
+function nzbFiles(xml, openingOffsets) {
+  return [...xml.matchAll(/<file\s+([^>]*)>([\s\S]*?)<\/file>/gi)].map(match => {
+    const [tag, attrs, file] = match;
+    const offsets = openingOffsets && [];
+    const contentOffset = offsets && match.index + tag.length - file.length - '</file>'.length;
+    const parsed = {
+      subject: entityDecode((attrs.match(/\bsubject="([^"]*)"/i) || [, ''])[1]),
+      segments: [...file.matchAll(/<segment\b([^>]*)>([\s\S]*?)<\/segment>/gi)].map(segment => {
+        const [element, segmentAttrs, id] = segment;
+        const number = Number((segmentAttrs.match(/\bnumber="(\d+)"/i) || [, ''])[1]);
+        const bytes = Number((segmentAttrs.match(/\bbytes="(\d+)"/i) || [, ''])[1]);
+        if (offsets && number >= 1 && number <= 12 && id.trim()) {
+          offsets[number - 1] ??= contentOffset + segment.index + element.length;
+        }
+        return { number, ...(bytes > 0 ? { bytes } : {}), id: entityDecode(id.trim()) };
+      }).filter(segment => segment.number > 0).sort((a, b) => a.number - b.number)
+    };
+    if (offsets) openingOffsets.set(parsed, offsets);
+    return parsed;
+  });
 }
 function videosFrom(files) { return files.filter(file => /\.(mkv|mp4|m4v|mov|webm)(?:\"|\s|$)/i.test(file.subject) && file.segments.length).sort((a, b) => b.segments.length - a.segments.length); }
 export function videoFile(xml) { return videosFrom(nzbFiles(xml))[0]; }
@@ -1238,7 +1284,8 @@ export async function openPostedRangeServer(job, settings, connect = connectNntp
   const posted = job.file, release = job.release, releaseKey = job.releaseKey || release;
   const layout = postedFileByteLayout(posted);
   if (!layout) return null;
-  let deliveredArticles = 0, deliveredBytes = 0, speedSamples = 0;
+  let deliveredArticles = 0, deliveredBytes = 0, speedSamples = 0, rangeWaitMs = 0, rangeBytes = 0;
+  let measureProbeRange = options.measureProbeRange && job.diagnosticsEnabled;
   const meter = job.diagnosticsEnabled ? createArticleDeliveryMeter(sample => {
     speedSamples++;
     jobEvent(job, 'article-delivery', `Live Usenet articles: ${(sample.bytesPerSecond / 1_000_000).toFixed(1)} MB/s across ${sample.articles} articles over ${(sample.elapsedMs / 1000).toFixed(1)}s.`, { ...sample, release });
@@ -1253,7 +1300,7 @@ export async function openPostedRangeServer(job, settings, connect = connectNntp
       const cached = await playbackPersistence.getSegment(posted, index, settings).catch(() => null);
       if (cached) return cached;
     }
-    const bytes = await loader.load(segment, index);
+    const bytes = (await takeOpeningArticle(posted, index))?.bytes || await loader.load(segment, index);
     if (settings.usenetHost) playbackPersistence.setSegment(posted, index, settings, bytes);
     return bytes;
   });
@@ -1278,7 +1325,15 @@ export async function openPostedRangeServer(job, settings, connect = connectNntp
       let aborted = false; res.on('close', () => { aborted = true; });
       // A deeper queue than the real lane count delays new seeks behind reads
       // that FFprobe has already abandoned.
-      await writePostedFileRange(posted, start, end, load, async chunk => { if (!res.write(chunk)) await waitForDrain(res); }, { shouldContinue: () => !aborted, concurrency: loader.concurrency });
+      let waitingSince = measureProbeRange && performance.now();
+      await writePostedFileRange(posted, start, end, load, async chunk => {
+        if (measureProbeRange) {
+          rangeWaitMs += performance.now() - waitingSince;
+          rangeBytes += chunk.length;
+        }
+        if (!res.write(chunk)) await waitForDrain(res);
+        if (measureProbeRange) waitingSince = performance.now();
+      }, { shouldContinue: () => !aborted, concurrency: loader.concurrency });
       if (!aborted) res.end();
     })().catch(error => {
       if (job.file === posted) rejectPlaybackSource(job, settings, release, releaseKey, error);
@@ -1289,6 +1344,10 @@ export async function openPostedRangeServer(job, settings, connect = connectNntp
   const address = server.address();
   return {
     url: `http://127.0.0.1:${address.port}/video`,
+    probeRangeStats: measureProbeRange ? () => {
+      measureProbeRange = false;
+      return { probeRangeWaitMs: Math.round(rangeWaitMs), probeRangeBytes: rangeBytes };
+    } : undefined,
     async close() {
       try {
         await new Promise(resolve => server.close(resolve));
@@ -1437,8 +1496,8 @@ function torrentMatroskaInput(job, input) {
 }
 
 const playbackInspections = createValidatedPreparationCache();
-const SHORT_OPENING_SECONDS = 6;
-function playbackInspection(job, settings, input, shortOpening = false) {
+const SHORT_OPENING_SECONDS = 4;
+function playbackInspection(job, settings, input, shortOpening = false, probeRangeStats) {
   settings.signal?.throwIfAborted();
   const source = ['cached-convert', 'cached'].includes(job.mode) ? job : job.torrentSource || job.file;
   const scope = playbackScope(settings);
@@ -1463,15 +1522,29 @@ function playbackInspection(job, settings, input, shortOpening = false) {
       // metadata and opening packets together instead of reopening the source.
       // Other paths retain early metadata publication for speculative encoding.
       const combined = settings.repairVideoTimeline || settings.preflight && job.torrentSource;
-      const inspect = (combined, openingSeconds) => probePlaybackSource({
+      const inspect = (combined, openingSeconds, headerOnly) => probePlaybackSource({
         input, execute: args => runPlaybackProbe(job, settings, args), signal: settings.signal,
-        readTimeout, inputOptions, combined, scope, openingSeconds,
+        readTimeout, inputOptions, combined, scope, openingSeconds, headerOnly,
         source: !job.progressiveArchive && !job.torrentSource ? job.file : undefined,
         archives: job.progressiveArchive ? progressiveArchiveVolumes(job.archives || []) : undefined,
         archiveSource: job.progressiveArchive ? job.archiveSource : undefined
       });
-      let probe, shortened = false;
+      let probe, shortened = false, headerOnly = false;
       if (shortOpening) {
+        try {
+          const header = await inspect(false, undefined, true);
+          const video = header.streams?.filter(stream => stream.codec_type === 'video');
+          const av = header.streams?.filter(stream => stream.codec_type === 'video' || stream.codec_type === 'audio');
+          headerOnly = header.format?.format_name === 'matroska,webm'
+            && Number.isFinite(Number(header.format.duration)) && Number(header.format.duration) >= 20
+            && video?.length === 1 && video[0].codec_name === 'h264' && video[0].width > 0 && video[0].height > 0 && frameRate(video[0]) > 0
+            && av.length > 1 && av.every(stream => Number.isInteger(stream.index) && stream.index >= 0 && stream.codec_name
+              && (stream.codec_type !== 'audio' || stream.channels > 0))
+            && new Set(av.map(stream => stream.index)).size === av.length;
+          if (headerOnly) probe = header;
+        } catch { settings.signal?.throwIfAborted(); }
+      }
+      if (shortOpening && !headerOnly) {
         try {
           probe = await inspect(true, SHORT_OPENING_SECONDS);
           const video = probe.streams?.find(stream => stream.codec_type === 'video');
@@ -1483,18 +1556,22 @@ function playbackInspection(job, settings, input, shortOpening = false) {
             && coversOpening(video.index) && coversOpening(audio) && !playbackTimelineIssue(probe.packets, video.index, audio);
         } catch { settings.signal?.throwIfAborted(); }
       }
-      if (!stored && !shortened) probe = await inspect(combined);
+      if (!stored && !shortened && !headerOnly) probe = await inspect(combined);
       const video = probe?.streams?.find(stream => stream.codec_type === 'video');
       const videoIndex = stored ? stored.videoIndex : video?.index;
       const metadata = stored ? { ...stored } : { tracks: playbackTracks(probe.streams), audioIndex: preferredAudioStream(probe.streams || [], settings.untaggedAudioTrack), duration: Number.isFinite(Number(probe.format?.duration)) ? Math.max(0, Number(probe.format.duration)) : 0, videoFrameRate: frameRate(video), videoCodec: video?.codec_name || null, videoPixelFormat: video?.pix_fmt || null, videoIndex };
       // A metadata hit never stands in for a fresh packet/timeline check.
       delete metadata.repairVideoFrameRate;
       if (stored) jobEvent(job, 'archive-probe-reused', 'Reused verified audio and duration metadata; checking fresh opening packets.');
-      if (shortened) metadata.shortOpening = true;
+      if (shortened || headerOnly) metadata.shortOpening = true;
+      if (headerOnly) metadata.headerOnly = true;
       publish(metadata);
       jobEvent(job, 'metadata-ready', 'Source audio and duration identified.', { elapsedMs: Math.round(performance.now() - started),
-        combined: Boolean(combined && !stored), ...(shortened ? { openingSeconds: SHORT_OPENING_SECONDS } : {}) });
-      if (shortened) return metadata;
+        combined: Boolean(combined && !stored && !headerOnly),
+        ...(headerOnly ? { probeMethod: 'matroska-headers' } : shortened ? { openingSeconds: SHORT_OPENING_SECONDS } : {}),
+        // Only take the snapshot before this endpoint is shared with FFmpeg.
+        ...(shortOpening ? probeRangeStats?.() : undefined) });
+      if (shortened || headerOnly) return metadata;
       if (settings.preflight && job.torrentSource) setJob(job, 'selecting', 'Checking torrent audio and video timeline…', 48);
       const timeline = combined && !stored ? probe : await inspect(true);
       const issue = playbackTimelineIssue(timeline.packets || [], videoIndex, metadata.audioIndex);
@@ -1522,13 +1599,13 @@ export async function startHlsConversion(job, settings, start, directory, onProg
   try {
     const growing = job.progressiveArchive && !job.archiveSource?.complete && !job.archiveSource?.randomAccess;
     const forwardSeek = growing && start > 0 && videoType(job.file.subject) === 'video/x-matroska';
-    rangeSource = !cached ? await openPostedRangeServer(job, settings, undefined, { forwardSeek }) : null;
-    if (!cached && !rangeSource) throw new Error('This release lacks the byte layout required for segmented playback. Try preparing a downloaded copy.');
-    const input = cached ? job.sourcePath || job.path : rangeSource.url;
     const shortOpening = settings.preflight && settings.repairVideoTimeline && !settings.frameInterpolation && !cached
       && !job.torrentSource && !job.progressiveArchive && !job.nextPreparation && start === 0 && audioTrack === undefined
-      && job.media?.type === 'movie' && requestedStrategy === 'remux' && videoType(job.file.subject) === 'video/x-matroska';
-    const inspection = getInspection(job, settings, input, shortOpening);
+      && job.media?.type === 'movie' && requestedStrategy === 'remux' && videoType(job.file?.subject || '') === 'video/x-matroska';
+    rangeSource = !cached ? await openPostedRangeServer(job, settings, undefined, { forwardSeek, measureProbeRange: shortOpening }) : null;
+    if (!cached && !rangeSource) throw new Error('This release lacks the byte layout required for segmented playback. Try preparing a downloaded copy.');
+    const input = cached ? job.sourcePath || job.path : rangeSource.url;
+    const inspection = getInspection(job, settings, input, shortOpening, rangeSource?.probeRangeStats);
     const [metadata, pacing] = await withPlaybackSignal(Promise.all([inspection.metadata, getPacing(growing && !forwardSeek ? start : 0)]), settings.signal);
     // Torrent preflight completes both bounded probes before segment startup.
     // Ordinary playback retains speculative conversion unless repair needs the timeline.
@@ -1614,6 +1691,9 @@ export async function startHlsConversion(job, settings, start, directory, onProg
         source = await openPostedRangeServer(job, reviewSettings);
         const full = await withPlaybackSignal(getInspection(job, reviewSettings, source.url).validated, reviewSettings.signal);
         if (full.repairVideoFrameRate) throw Object.assign(new Error('The source needs timeline repair. Trying another release.'), { code: 'INVALID_MEDIA_TIMELINE' });
+        if (metadata.headerOnly && full.audioIndex !== audioIndex) {
+          throw Object.assign(new Error('The opening audio selection did not match the full source. Trying another release.'), { code: 'INVALID_MEDIA_TIMELINE' });
+        }
       } catch (error) {
         if (!signal.aborted) rejectPlaybackSource(job, settings, release, releaseKey, error);
         throw error;
@@ -1750,7 +1830,13 @@ export async function preflightLiveCandidate(job, settings, start = 0, { session
       for (let attempt = 0; ; attempt++) {
         signal.throwIfAborted();
         const streams = await inspect(session.directory, signal) || [];
-        try { assertPlayableHlsOpening(streams); break; }
+        try {
+          if (job.selectedAudioTrack != null && !streams.some(stream => stream.codec_type === 'audio')) {
+            throw Object.assign(new Error('The first playback segment does not contain the selected audio.'), { code: 'PLAYBACK_SEGMENT_PROBE_FAILED' });
+          }
+          assertPlayableHlsOpening(streams);
+          break;
+        }
         catch (error) {
           if (error.code !== 'PLAYBACK_SEGMENT_PROBE_FAILED' || attempt >= 15) throw error;
           const state = session.health?.();
@@ -2037,17 +2123,98 @@ export async function findReleases(settings, media, includeYear = true, { reques
   if (episodic && includeYear && ranked.length <= 1) ranked = rank([...candidates, ...await fallbackSearch(extraTitles, 'search')], selection);
   return ranked;
 }
+// Only inspect a bounded XML prefix. The complete parser still decides which
+// file to use; nothing fetched here becomes visible before that confirmation.
+function nzbOpeningPrefix(xml, release) {
+  const root = /<nzb[\s>]/i.exec(xml);
+  if (!root) return null;
+  const files = /<file\s+([^>]*)>([^]*?)(?=<\/file>|$)/gi;
+  files.lastIndex = root.index;
+  for (const [, attrs, content] of xml.matchAll(files)) {
+    const subject = entityDecode(attrs.match(/\bsubject="([^"]*)"/i)?.[1]);
+    if (/\bsample\b/i.test(subject) || videoType(subject) !== 'video/x-matroska' || playbackStrategy(subject, release.title) !== 'remux') continue;
+    const ids = Array(OPENING_ARTICLE_COUNT).fill(null);
+    for (const [, attrs, text] of content.matchAll(/<segment\b([^>]*)>([^<]*)<\/segment>/gi)) {
+      const number = Number(attrs.match(/\bnumber="(\d+)"/i)?.[1]);
+      if (number < 1 || number > ids.length || !number) continue;
+      const id = entityDecode(text.trim());
+      if (!/^[^\s<>\x00-\x1f\x7f]+@[^\s<>\x00-\x1f\x7f]+$/.test(id) || ids[number - 1]) return null;
+      ids[number - 1] = id;
+    }
+    if (ids.every(Boolean) && new Set(ids).size === ids.length) return { subject, ids };
+    return null;
+  }
+  return null;
+}
+
+function startOpeningArticleBatch(prefix, settings, signal) {
+  const controller = new AbortController();
+  const deadline = AbortSignal.any([controller.signal, signal, AbortSignal.timeout(2500)]);
+  const width = Math.min(4, Math.floor(Number(settings.maxConnections) || 4));
+  const articles = [];
+  for (const [index, id] of prefix.ids.entries()) {
+    articles.push((async () => {
+      if (index >= width) await articles[index - width];
+      if (deadline.aborted) return null;
+      const client = await connectNntp({ ...settings, signal: deadline });
+      try {
+        const article = await readOpeningYenc(client, id, MAX_OPENING_ARTICLE_BYTES);
+        return article.partBegin && article.partEnd >= article.partBegin && article.partSize === article.bytes.length ? article : null;
+      } finally { client.close(); }
+    })().catch(() => null));
+  }
+  return { ...prefix, articles, cancel: () => controller.abort(), reused: 0 };
+}
+
 async function loadNzb(release, settings, signal, onTiming) {
   const target = new URL(release.nzbUrl); if (!target.searchParams.has('apikey')) target.searchParams.set('apikey', settings.indexerKey);
   const started = onTiming ? performance.now() : 0;
   const reply = await fetch(target, { signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(20000)]) : AbortSignal.timeout(20000) });
   const headersAt = onTiming ? performance.now() : 0;
   if (!reply.ok) throw new Error(`Indexer returned HTTP ${reply.status} while loading an NZB.`);
-  const nzb = await reply.text();
-  onTiming?.({ headersMs: Math.round(headersAt - started), bodyMs: Math.round(performance.now() - headersAt) });
+  let nzb;
+  if ((onTiming || settings.onNzbOpeningPrefix) && reply.body) {
+    const decoder = new TextDecoder(), chunks = [], checkpoints = onTiming && [];
+    let length = 0, prefix = settings.onNzbOpeningPrefix ? '' : null;
+    const append = text => {
+      if (!text) return;
+      chunks.push(text);
+      length += text.length;
+      if (checkpoints) checkpoints.push({ length, ms: Math.round(performance.now() - headersAt) });
+      if (prefix !== null) {
+        const limit = 512 * 1024;
+        prefix += text.slice(0, limit - prefix.length);
+        const opening = nzbOpeningPrefix(prefix, release);
+        if (opening) settings.onNzbOpeningPrefix(opening);
+        if (opening || prefix.length === limit) prefix = null;
+      }
+    };
+    for await (const chunk of reply.body) append(decoder.decode(chunk, { stream: true }));
+    append(decoder.decode());
+    nzb = chunks.join('');
+    onTiming?.({ headersMs: Math.round(headersAt - started), bodyMs: Math.round(performance.now() - headersAt), checkpoints });
+  } else {
+    nzb = await reply.text();
+    onTiming?.({ headersMs: Math.round(headersAt - started), bodyMs: Math.round(performance.now() - headersAt) });
+  }
   if (!/<nzb[\s>]/i.test(nzb)) throw new Error(indexerError(nzb));
   return nzb;
 }
+// Measure the eventual winner's contiguous prefix, not the first XML file
+// or the first individual ID. Segment numbers may arrive out of order.
+function nzbOpeningTiming(offsets, checkpoints, directVideoFiles) {
+  const timing = { directVideoFiles };
+  let lastOffset = 0, index = 0;
+  for (const [count, field] of [[1, 'openingArticle1Ms'], [4, 'openingArticles4Ms'], [12, 'openingArticles12Ms']]) {
+    for (; index < count; index++) {
+      if (offsets[index] == null) return timing;
+      lastOffset = Math.max(lastOffset, offsets[index]);
+    }
+    timing[field] = checkpoints.find(point => point.length >= lastOffset)?.ms;
+  }
+  return timing;
+}
+
 async function probeObfuscatedNzb(nzb, settings) {
   const files = nzbFiles(nzb).filter(file => file.segments.length), resolved = new Map(), client = await connectNntp(settings);
   const probe = async file => { let detected; await client.body(file.segments[0].id, line => { if (!detected) detected = yencName(line); }); const next = detected ? { ...file, subject: detected } : file; resolved.set(file, next); return next; };
@@ -2069,6 +2236,10 @@ async function saveUsenetPlaybackPlan(job, settings, persistence, plan) {
 
 function jobEvent(job, activity, message, details = {}) {
   notifyPlayback(job);
+  recordJobEvent(job, activity, message, details);
+}
+
+function recordJobEvent(job, activity, message, details) {
   logPlaybackEvent(job, activity, message, details);
   job.events ||= [];
   job.events.push({ at: Date.now(), activity, message, ...details });
@@ -2226,9 +2397,17 @@ async function prepareArchive(job, settings, archives) {
     jobEvent(job, 'ready', job.message, { release: job.release || null, strategy: job.strategy || null, mode: job.mode });
   } catch (error) { await rm(directory, { recursive: true, force: true }); job.directory = previousDirectory; throw error; }
 }
-async function savedPlanAvailable(plan, settings) {
+async function savedPlanAvailable(plan, settings, timing) {
+  let started = timing && performance.now();
   const client = await connectNntp(settings);
-  try { return await client.has(plan.file.segments[0].id) && await client.has(plan.file.segments.at(-1).id); }
+  if (timing) timing.connectionMs = Math.round(performance.now() - started);
+  async function check(segment, metric) {
+    if (!timing) return client.has(segment.id);
+    started = performance.now();
+    try { return await client.has(segment.id); }
+    finally { timing[metric] = Math.round(performance.now() - started); }
+  }
+  try { return await check(plan.file.segments[0], 'firstArticleMs') && await check(plan.file.segments.at(-1), 'tailArticleMs'); }
   catch { return false; }
   finally { client.close(); }
 }
@@ -2311,7 +2490,15 @@ export async function preparePlayback(job, settings, { search = findReleases, lo
       if (!await prepareTorrent()) throw new Error('No alternative torrent passed the playback startup check.');
       return;
     }
-    const savedPlan = !job.manualRelease && persistence ? await persistence.getPlan(job.media, settings).catch(() => null) : null;
+    let savedPlan = null;
+    if (!job.manualRelease && persistence) {
+      const started = job.diagnosticsEnabled && performance.now();
+      savedPlan = await persistence.getPlan(job.media, settings).catch(() => null);
+      if (job.diagnosticsEnabled) recordJobEvent(job, 'saved-plan-lookup', 'Looked up the saved playback source.', {
+        elapsedMs: Math.round(performance.now() - started),
+        sourceKind: savedPlan?.file ? 'standalone' : savedPlan?.archives ? 'archive' : savedPlan?.torrentSource ? 'torrent' : 'none'
+      });
+    }
     if (!job.offlineDownload && savedPlan?.torrentSource) torrentPlans.set(job.media, savedPlan.torrentSource, playbackScope(settings));
     if (!job.offlineDownload && !job.manualRelease && torrentPlans.get(job.media, playbackScope(settings))) {
       if (await prepareTorrent()) return;
@@ -2339,7 +2526,16 @@ export async function preparePlayback(job, settings, { search = findReleases, lo
           && !job.rejectedReleases?.has(saved.releaseKey || saved.release) && !await health.has(settings, job.media, saved.releaseKey || saved.release)) {
           // A restored plan keeps its original validation, with a cheap live
           // first/tail availability check before reuse after a restart.
-          if (await verify(saved, settings)) {
+          const timing = job.diagnosticsEnabled ? {} : undefined;
+          const started = timing && performance.now();
+          let available;
+          try { available = await verify(saved, settings, timing); }
+          finally {
+            if (timing) recordJobEvent(job, 'saved-plan-availability', 'Checked live availability of the saved Usenet source.', {
+              ...timing, elapsedMs: Math.round(performance.now() - started), outcome: available == null ? 'error' : available ? 'available' : 'unavailable'
+            });
+          }
+          if (available) {
             plan = { ...saved, prefetchedSegments: new Map() };
             plans.set(job.media, plan, playbackScope(settings));
             jobEvent(job, 'persistent-plan-hit', 'Reusing the validated source saved on disk.');
@@ -2502,19 +2698,37 @@ export async function preparePlayback(job, settings, { search = findReleases, lo
       return checking;
     };
     const directNzbs = new Map();
-    const describe = async (release, signal, directCandidate) => {
+    const describe = async (release, signal, directCandidate, overlapOpening = false) => {
       const combined = settings.signal ? AbortSignal.any([signal, settings.signal]) : signal;
       const measure = directCandidate && settings.playbackDiagnostics;
+      let batch;
       const { nzb, elapsedMs, transfer } = directNzbs.get(release) || await descriptionLimit(async () => {
         combined.throwIfAborted();
         let transfer;
-        const started = performance.now(), result = await load(release, settings, combined, measure ? timing => { transfer = timing; } : undefined);
-        combined.throwIfAborted();
-        const elapsedMs = Math.round(performance.now() - started);
-        providerHints?.record(releaseIdentity(release), { elapsedMs });
-        return { nzb: result, elapsedMs, transfer };
+        const started = performance.now();
+        const loadSettings = overlapOpening ? { ...settings, onNzbOpeningPrefix: prefix => {
+          batch = startOpeningArticleBatch(prefix, settings, combined);
+          if (measure) jobEvent(job, 'opening-articles-started', 'Started opening article reads during the NZB transfer.', {
+            candidate: directCandidate, articleCount: prefix.ids.length, elapsedMs: Math.round(performance.now() - started)
+          });
+        } } : settings;
+        try {
+          const result = await load(release, loadSettings, combined, measure ? timing => { transfer = timing; } : undefined);
+          combined.throwIfAborted();
+          const elapsedMs = Math.round(performance.now() - started);
+          providerHints?.record(releaseIdentity(release), { elapsedMs });
+          return { nzb: result, elapsedMs, transfer };
+        } catch (error) { batch?.cancel(); throw error; }
       });
-      const files = nzbFiles(nzb), direct = videosFrom(files)[0], archives = archivesFrom(files);
+      const { checkpoints, ...transferTiming } = transfer || {};
+      const offsets = checkpoints && new Map();
+      const files = nzbFiles(nzb, offsets), videos = videosFrom(files), [direct] = videos, archives = archivesFrom(files);
+      if (batch) {
+        if (direct?.subject === batch.subject && batch.ids.every((id, index) => direct.segments[index]?.number === index + 1 && direct.segments[index].id === id)) {
+          openingArticleBatches.set(direct, batch);
+          setTimeout(() => openingArticleBatches.delete(direct), 5000).unref();
+        } else batch.cancel();
+      }
       const progressiveVolumes = !direct && archives.length ? progressiveArchiveVolumes(archives) : null;
       if (!direct && archives.length) rememberArchive(release, progressiveVolumes);
       const articleSet = articleSetIdentity(direct ? [direct] : archives);
@@ -2522,7 +2736,8 @@ export async function preparePlayback(job, settings, { search = findReleases, lo
         const strategy = direct && playbackStrategy(direct.subject, release.title);
         const standalone = strategy === 'raw' || strategy === 'remux';
         if (measure) jobEvent(job, 'release-nzb-ready', 'Shortlisted NZB fetched and inspected.', {
-          candidate: directCandidate, release: release.title, elapsedMs, ...transfer, standalone
+          candidate: directCandidate, release: release.title, elapsedMs, ...transferTiming, standalone,
+          ...(direct && offsets ? nzbOpeningTiming(offsets.get(direct), checkpoints, videos.length) : {})
         });
         if (!standalone) {
           directNzbs.set(release, { nzb, elapsedMs });
@@ -2593,7 +2808,8 @@ export async function preparePlayback(job, settings, { search = findReleases, lo
       if (directIndices.length) {
         const originalDirect = index => candidateIndices[directIndices[index]];
         for await (const result of prefetchReleaseDescriptions(directIndices,
-          (index, signal) => describe(releases[index], signal, candidateIndices[index] + 1), 3, undefined, undefined, {
+          (index, signal) => describe(releases[index], signal, candidateIndices[index] + 1,
+            index === 0 && load === loadNzb && settings.usenetHost && Number(settings.maxConnections) !== 1 && !job.selectionStart), 3, undefined, undefined, {
             deferSlow: true,
             readinessKey: index => equivalentPreference(releases[index]),
             isReady: Boolean,
@@ -2727,7 +2943,9 @@ export async function preparePlayback(job, settings, { search = findReleases, lo
           throwIfDownloadCancelled(job);
           Object.assign(job, { status: 'ready', message: strategy === 'raw' ? 'Direct stream selected.' : strategy === 'remux' ? 'Live browser-compatible stream selected.' : 'Live converted stream selected.', progress: 100, mode: 'direct' });
           finishReleaseSelection(job, candidateIndex);
-          jobEvent(job, 'ready', job.message, { release: release.title, strategy, mode: 'direct' });
+          const openingBatch = openingArticleBatches.get(direct);
+          jobEvent(job, 'ready', job.message, { release: release.title, strategy, mode: 'direct',
+            ...(job.diagnosticsEnabled && openingBatch ? { openingArticlesReused: openingBatch.reused } : {}) });
           if (!job.manualRelease && !settings.manualReleaseSelection) {
             plans.set(job.media, { file: direct, release: release.title, releaseKey: releaseIdentity(release), strategy, videoAcceleration: job.videoAcceleration, prefetchedSegments: new Map([[0, firstSegment]]) }, playbackScope(settings));
             if (persistence) void saveUsenetPlaybackPlan(job, settings, persistence, { file: direct, release: release.title, releaseKey: releaseIdentity(release), strategy });
@@ -3425,6 +3643,7 @@ export async function handleRequest(req, res) {
     if (playMatch) {
       const job = playbackJobs.get(playMatch[1]); if (!job) return json(res, 404, { error: 'Playback session not found.' });
       if (req.method === 'GET' && !playMatch[2]) {
+        const started = job.diagnosticsEnabled && performance.now();
         if (url.searchParams.has('after')) {
           const controller = new AbortController();
           const cancel = () => controller.abort();
@@ -3432,7 +3651,9 @@ export async function handleRequest(req, res) {
           await waitForPlayback(job, Number(url.searchParams.get('after')), { signal: controller.signal });
           if (controller.signal.aborted) return;
         }
-        return json(res, 200, publicJob(job));
+        const response = publicJob(job);
+        if (job.diagnosticsEnabled) response.statusTiming = { respondedAt: Date.now(), handlerMs: Math.round(performance.now() - started) };
+        return json(res, 200, response);
       }
       if (req.method === 'POST' && playMatch[2] === 'retry-source') {
         const input = await body(req), start = Number(input.start || 0);

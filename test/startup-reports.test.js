@@ -42,7 +42,14 @@ test('superseded attempts cannot inherit an old job or fire a late deadline', ()
   assert.equal(h.reports.at(-2).incident.outcome, 'cancelled');
   assert.equal(h.reports.at(-1).jobId, null);
   assert.equal(h.reports.at(-1).snapshot, undefined);
+  h.reporter.job({ id: 'new', status: 'preparing' });
+  h.reporter.statusRequest('old', { status: 'ready' });
+  for (let i = 0; i < 13; i++) h.reporter.statusRequest('new', { revision: i, status: 'preparing' });
+  h.reporter.statusRequest('new', { revision: 13, status: 'ready' });
   h.at(900); h.reporter.finish('failed', { message: 'No usable release' });
+  assert.equal(h.reports.at(-1).incident.stage, 'preparing');
+  assert.deepEqual(h.reports.at(-1).statusRequests.map(({ revision }) => revision), Array.from({ length: 12 }, (_, i) => i + 2));
+  assert.equal(h.reports.at(-1).statusRequests.at(-1).status, 'ready');
   const count = h.reports.length;
   oldDeadline(); h.reporter.finish('playing');
   assert.equal(h.reports.length, count);

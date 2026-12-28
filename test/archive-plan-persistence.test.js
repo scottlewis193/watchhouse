@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, rm, readFile, writeFile } from 'node:fs/promises';
+import { mkdtemp, rm, readFile, readdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createPlaybackPersistence } from '../src/lib/server/playback-persistence.js';
@@ -74,7 +74,7 @@ test('invalid archive manifests never become reusable plans', () => fixture(asyn
 }));
 
 test('corrupt archive records are discarded on restart before provider work', () => fixture(async root => {
-  const path = join(root, 'records.json');
+  const directory = join(root, 'records-v3');
   for (const corrupt of [
     value => { value.manifest.archives[0].segments[0].id = 'different'; },
     value => { value.manifest.archives[0].segments[0].bytes = null; },
@@ -86,8 +86,10 @@ test('corrupt archive records are discarded on restart before provider work', ()
     value => { delete value.checksum; }
   ]) {
     await createPlaybackPersistence(root).setPlan(media, settings, plan);
+    const [name] = await readdir(directory);
+    const path = join(directory, name);
     const data = JSON.parse(await readFile(path, 'utf8'));
-    corrupt(data.records[0][1].value);
+    corrupt(data[1].value);
     await writeFile(path, JSON.stringify(data));
     assert.equal(await createPlaybackPersistence(root).getPlan(media, settings), null);
     assert.equal(await createPlaybackPersistence(root).getPlan(media, settings), null);

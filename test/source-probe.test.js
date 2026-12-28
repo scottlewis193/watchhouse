@@ -99,16 +99,28 @@ test('unsafe or incomplete archive identities fall back to full probing without 
   });
 });
 
-test('six-second inspection reaches delayed audio without reading the full opening window', async () => {
+test('header-only Matroska inspection keeps delayed and tagged audio tracks without an opening packet scan', async () => {
   await withSource(async input => {
-    const result = await createSourceProbe()({ input, execute, combined: true, openingSeconds: 6 });
-    assert.equal(result.streams.length, 3);
-    assert.ok(result.packets.some(packet => packet.stream_index === 2 && Number(packet.dts_time) > 4));
-    assert.ok(result.packets.every(packet => Number(packet.dts_time) < 6.2));
+    const probe = createSourceProbe();
+    const header = await probe({ input, execute, headerOnly: true });
+    const full = await probe({ input, execute });
+    assert.equal(header.format.duration, full.format.duration);
+    const audio = result => result.streams.filter(stream => stream.codec_type === 'audio').map(stream => [stream.index, stream.tags.language]);
+    assert.deepEqual(audio(header), [[1, 'fra'], [2, 'eng']]);
+    assert.deepEqual(audio(header), audio(full));
   });
 });
 
-for (const early of [false, true]) test(`a ${early ? 'suspicious opening falls back to full validation' : 'later timestamp gap rejects a direct movie after startup'}`, { timeout: 10000 }, async () => {
+test('four-second inspection reaches delayed audio without reading the full opening window', async () => {
+  await withSource(async input => {
+    const result = await createSourceProbe()({ input, execute, combined: true, openingSeconds: 4 });
+    assert.equal(result.streams.length, 3);
+    assert.ok(result.packets.some(packet => packet.stream_index === 2 && Number(packet.dts_time) > 3.5));
+    assert.ok(result.packets.every(packet => Number(packet.dts_time) < 4.2));
+  });
+});
+
+for (const early of [false, true]) test(`a ${early ? 'non-H.264 opening falls back to full validation before encoding' : 'later timestamp gap rejects a header-first direct movie after startup'}`, { timeout: 10000 }, async () => {
   const root = await mkdtemp(join(tmpdir(), 'source-opening-gap-'));
   let session;
   try {
@@ -117,9 +129,9 @@ for (const early of [false, true]) test(`a ${early ? 'suspicious opening falls b
     await run('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=160x90:rate=25:duration=24',
       '-f', 'lavfi', '-i', 'sine=frequency=440:duration=24',
       '-vf', select, '-af', `a${select}`,
-      '-fps_mode', 'vfr', '-c:v', 'libx264', '-preset', 'ultrafast', '-g', '50', '-c:a', 'aac', file]);
+      '-fps_mode', 'vfr', '-c:v', early ? 'mpeg4' : 'libx264', ...(early ? [] : ['-preset', 'ultrafast']), '-g', '50', '-c:a', 'aac', file]);
     const bytes = await readFile(file);
-    const job = { media: { type: 'movie', id: -1 }, mode: 'direct', strategy: 'remux', events: [], release: 'Local H.264 fixture',
+    const job = { media: { type: 'movie', id: -1 }, mode: 'direct', strategy: 'remux', diagnosticsEnabled: true, events: [], release: 'Local H.264 fixture',
       file: { subject: 'gap.mkv', segments: [{ id: 'local-fixture', decodedBytes: bytes.length }] }, prefetchedSegments: new Map([[0, bytes]]) };
     const opening = createHlsSession({ root, produce: directory =>
       startHlsConversion(job, { preflight: true, repairVideoTimeline: true }, 0, directory, undefined, async () => []) });
@@ -131,7 +143,9 @@ for (const early of [false, true]) test(`a ${early ? 'suspicious opening falls b
     }
     session = await opening;
     await session.ready();
-    assert.equal(job.events.find(event => event.activity === 'metadata-ready').openingSeconds, 6);
+    const probe = job.events.find(event => event.activity === 'metadata-ready');
+    assert.equal(probe.probeMethod, 'matroska-headers');
+    assert.ok(probe.probeRangeBytes > 0);
     assert.equal(job.rejectedReleases, undefined);
     assert.ok((await session.read('segment-000000.m4s')).length > 0);
     const deadline = Date.now() + 3000;

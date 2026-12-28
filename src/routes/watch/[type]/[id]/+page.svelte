@@ -322,6 +322,7 @@
   }
 
   async function showReadyPlayback(job, requestToken) {
+    startupReports.stage('applying-ready-source');
     const entry = progressFor(currentMedia);
     const duration = progressDuration(job.mode, player?.duration) || resolvedMediaDuration(sourceDuration, currentMedia?.durationHint, entry?.duration);
     streamStart = hasGrowingStreamDuration(job.mode) ? recoveryPosition || (resumePlayback ? resumePosition(entry, duration) : 0) : 0;
@@ -341,6 +342,21 @@
     if (playbackRequests.isCurrent(requestToken)) diagnosticPollTimer = setTimeout(() => void refreshDiagnostics(job.id, requestToken), 1000);
   }
 
+  async function requestPlaybackStatus(id, requestToken, signal, after) {
+    const sentAt = Date.now(), started = performance.now();
+    let job;
+    try {
+      job = await api.get(`/api/play/${id}${after === undefined ? '' : `?after=${after}`}`, { signal });
+      return job;
+    } finally {
+      if (playbackRequests.isCurrent(requestToken)) startupReports.statusRequest(id, {
+        sentAt, completedAt: Date.now(), elapsedMs: Math.round(performance.now() - started),
+        mode: after === undefined ? 'fallback' : 'long-poll', after,
+        status: job?.status ?? (signal.aborted ? 'aborted' : 'failed'), revision: job?.revision, ...job?.statusTiming
+      });
+    }
+  }
+
   async function poll(id, requestToken, attempt = 0) {
     try {
       const controller = new AbortController();
@@ -348,11 +364,11 @@
       const readinessTimeout = setTimeout(() => controller.abort(), 20000);
       let job, pushed = true;
       try {
-        job = await api.get(`/api/play/${id}?after=${playback?.revision || 0}`, { signal: readinessController.signal });
+        job = await requestPlaybackStatus(id, requestToken, controller.signal, playback?.revision || 0);
       } catch (error) {
         if (!playbackRequests.isCurrent(requestToken)) return;
         pushed = false;
-        job = await api.get(`/api/play/${id}`, { signal: AbortSignal.timeout(10000) });
+        job = await requestPlaybackStatus(id, requestToken, AbortSignal.timeout(10000));
       } finally { clearTimeout(readinessTimeout); }
       if (!playbackRequests.isCurrent(requestToken)) return;
       if (job.status === 'ready') return await showReadyPlayback(job, requestToken);

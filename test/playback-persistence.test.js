@@ -1,10 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, rm, readdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdtemp, rm, readdir, readFile, writeFile, stat, utimes } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createPlaybackPersistence } from '../src/lib/server/playback-persistence.js';
+import { createPlaybackPersistence, playbackScope } from '../src/lib/server/playback-persistence.js';
 import { offlineMediaKey } from '../src/lib/offline.js';
 
 test('the previous release ranking does not supply cached selections after upgrade', async () => {
@@ -25,8 +25,42 @@ test('the previous release ranking does not supply cached selections after upgra
       await cache.setPlan(media, settings, plan);
       assert.deepEqual(await cache.getPlan(media, settings), plan);
     }
-    const saved = new Map(JSON.parse(await readFile(path, 'utf8')).records);
-    for (const [key, entry] of previous) assert.deepEqual(saved.get(key), entry);
+    const restarted = createPlaybackPersistence(root);
+    for (const [media, plan] of entries) assert.deepEqual(await restarted.getPlan(media, settings), plan);
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test('legacy plans migrate and a save leaves other titles untouched on disk', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'resume-record-migration-'));
+  const settings = { usenetHost: 'provider' };
+  const first = { type: 'movie', id: 1 }, second = { type: 'movie', id: 2 };
+  const plan = { file: { subject: 'movie.mkv', segments: [{ id: 'one', decodedBytes: 4 }] }, release: 'Original', strategy: 'remux' };
+  const key = media => `plan:${offlineMediaKey(media)}:${playbackScope(settings)}`;
+  const legacy = join(root, 'records.json'), records = join(root, 'records-v3');
+  try {
+    await writeFile(legacy, JSON.stringify({ version: 1, records: [[key(first), { value: plan }], [key(second), { value: plan }]] }));
+    const cache = createPlaybackPersistence(root);
+    assert.deepEqual(await cache.getPlan(first, settings), plan);
+    assert.deepEqual(await cache.getPlan(second, settings), plan);
+    await assert.rejects(stat(legacy), { code: 'ENOENT' });
+    const names = await readdir(records);
+    const paths = await Promise.all(names.map(async name => {
+      const path = join(records, name);
+      const [recordKey] = JSON.parse(await readFile(path, 'utf8'));
+      return [recordKey, path];
+    }));
+    const untouched = new Map(paths).get(key(second));
+    await utimes(untouched, 0, 0);
+    const newer = { ...plan, release: 'Updated' };
+    await cache.setPlan(first, settings, newer);
+    assert.equal((await stat(untouched)).mtimeMs, 0);
+    const restarted = createPlaybackPersistence(root);
+    assert.deepEqual(await restarted.getPlan(first, settings), newer);
+    assert.deepEqual(await restarted.getPlan(second, settings), plan);
+    await restarted.deletePlan(second);
+    const later = createPlaybackPersistence(root);
+    assert.equal(await later.getPlan(second, settings), null);
+    assert.deepEqual(await later.getPlan(first, settings), newer);
   } finally { await rm(root, { recursive: true, force: true }); }
 });
 

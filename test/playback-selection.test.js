@@ -716,7 +716,7 @@ test('availability of the next release overlaps a slow preferred candidate witho
 test('restored plans avoid searching only after a live availability check and fall back when stale', async () => {
   const saved = { file: { subject: 'episode.mp4', segments: [{ id: 'saved', decodedBytes: 4 }] }, release: 'Saved', strategy: 'raw' };
   for (const available of [true, false]) {
-    const playback = job();
+    const playback = { ...job(), diagnosticsEnabled: true };
     let searched = 0, verified = 0;
     await preparePlayback(playback, {}, {
       persistence: { getPlan: async () => structuredClone(saved), setPlan: async () => {} },
@@ -729,6 +729,8 @@ test('restored plans avoid searching only after a live availability check and fa
     assert.equal(searched, available ? 0 : 1);
     assert.equal(playback.status, 'ready');
     assert.equal(playback.release, available ? 'Saved' : 'Replacement');
+    assert.deepEqual(playback.events.filter(event => event.activity.startsWith('saved-plan-')).map(event =>
+      event.sourceKind || event.outcome), ['standalone', available ? 'available' : 'unavailable']);
   }
 });
 
@@ -820,24 +822,34 @@ for (const alternate of ['equivalent', 'unavailable', 'different resolution', 'a
   });
 }
 
-test('local NZB timing separates response headers from a delayed body', async () => {
+test('local NZB timing measures the winning video’s contiguous IDs as the body arrives', async () => {
   const playback = job();
+  const segments = numbers => numbers.map(number => `<segment number="${number}">movie-${number}</segment>`).join('');
   const indexer = createServer((_req, res) => {
     res.writeHead(200, { 'content-type': 'application/xml' });
-    res.flushHeaders();
-    setTimeout(() => res.end(nzb('mkv')), 80);
+    res.write(`<nzb><file subject="sample.mkv"><segments><segment number="1">sample</segment></segments></file>`
+      + `<file subject="episode.mkv"><segments>${segments([4, 2, 1])}<segment number="3">movie-`);
+    setTimeout(() => res.end(`3</segment>${segments([5, 6, 7, 8, 9, 10, 11, 12])}</segments></file></nzb>`), 80);
   });
   await new Promise(resolve => indexer.listen(0, '127.0.0.1', resolve));
   try {
     await preparePlayback(playback, { playbackDiagnostics: true }, {
       search: async () => [{ title: 'Slow.Horses.S01E02.1080p.x264', nzbUrl: `http://127.0.0.1:${indexer.address().port}/nzb` }],
-      check: async () => Buffer.from('video'), health: { has: async () => false }, plans: createPlaybackPlanCache()
+      check: async file => {
+        assert.equal(file.subject, 'episode.mkv');
+        assert.equal(file.segments[2].id, 'movie-3');
+        return Buffer.from('video');
+      }, health: { has: async () => false }, plans: createPlaybackPlanCache()
     });
     assert.equal(playback.status, 'ready');
     const timing = playback.events.find(event => event.activity === 'release-nzb-ready');
     assert.ok(Number.isFinite(timing?.headersMs));
     assert.ok(timing.bodyMs >= 40, 'the response body wait must not be counted as waiting for headers');
     assert.ok(timing.elapsedMs >= timing.bodyMs);
+    assert.equal(timing.directVideoFiles, 2);
+    assert.ok(timing.openingArticles4Ms - timing.openingArticle1Ms >= 40, 'four IDs require segment three to finish');
+    assert.ok(timing.openingArticles12Ms >= timing.openingArticles4Ms && timing.openingArticles12Ms <= timing.bodyMs);
+    assert.equal(timing.checkpoints, undefined);
   } finally {
     indexer.closeAllConnections();
     await new Promise(resolve => indexer.close(resolve));

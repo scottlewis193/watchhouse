@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, rm, readFile, writeFile } from 'node:fs/promises';
+import { mkdtemp, rm, readFile, readdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createPlaybackPersistence } from '../src/lib/server/playback-persistence.js';
@@ -52,9 +52,11 @@ test('archive layout corruption and malformed mappings are cache misses', () => 
     assert.equal(await cache.getArchiveLayout(archives, settings), null);
   }
   await cache.setArchiveLayout(archives, settings, layout, media);
-  const path = join(root, 'records.json');
+  const directory = join(root, 'records-v3');
+  const [name] = await readdir(directory);
+  const path = join(directory, name);
   const data = JSON.parse(await readFile(path, 'utf8'));
-  data.records[0][1].value.layout.name = 'tampered.mkv';
+  data[1].value.layout.name = 'tampered.mkv';
   await writeFile(path, JSON.stringify(data));
   assert.equal(await createPlaybackPersistence(root).getArchiveLayout(archives, settings), null);
 }));

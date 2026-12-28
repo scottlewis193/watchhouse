@@ -12,7 +12,7 @@ export function createStartupReporter({ capture, send, now = () => performance.n
       const evidence = attempt.jobId && current?.jobId === attempt.jobId ? current : {};
       const durationMs = Math.max(0, now() - attempt.clock);
       const report = redactPlaybackReport({ ...evidence, media: attempt.media, jobId: attempt.jobId,
-        events: attempt.events.slice(), incident: { kind: 'startup', id: attempt.id,
+        events: attempt.events.slice(), statusRequests: attempt.statusRequests.slice(), incident: { kind: 'startup', id: attempt.id,
           startedAt: attempt.startedAt, durationMs, targetMs, metTarget: outcome === 'playing' ? durationMs <= targetMs : null,
           stage: attempt.stage, outcome, ...details } });
       void Promise.resolve(send(report)).catch(() => {});
@@ -37,7 +37,7 @@ export function createStartupReporter({ capture, send, now = () => performance.n
       // Never send release URLs or provider credentials as selection metadata.
       const { id, type, title, season, episode, releaseId } = media;
       const attempt = active = { id: identify(), media: { id, type, title, season, episode, releaseId },
-        jobId: null, startedAt: wallNow(), clock: now(), stage: 'selecting', events: [] };
+        jobId: null, startedAt: wallNow(), clock: now(), stage: 'selecting', events: [], statusRequests: [] };
       stage('requesting-release');
       publish(attempt, 'started');
       attempt.timer = schedule(() => { if (active === attempt) publish(attempt, 'slow'); }, targetMs);
@@ -52,6 +52,11 @@ export function createStartupReporter({ capture, send, now = () => performance.n
       if (job.id) active.jobId = job.id;
       if (['error', 'cancelled'].includes(job.status)) finish(job.status === 'error' ? 'failed' : 'cancelled', { message: job.message });
       else if (attached) publish(active, 'started');
+    },
+    statusRequest(id, timing) {
+      if (!active || active.jobId && active.jobId !== id) return;
+      active.statusRequests.push(timing);
+      if (active.statusRequests.length > 12) active.statusRequests.shift();
     },
     stage,
     finish

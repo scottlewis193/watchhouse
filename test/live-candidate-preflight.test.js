@@ -37,18 +37,22 @@ test('rejects a large opening timestamp gap like the observed buffered-only tail
   assert.throws(() => assertPlayableHlsOpening([{ codec_type: 'video', start_time: '125.3' }, { codec_type: 'audio', start_time: null }]), { code: 'PLAYBACK_SEGMENT_PROBE_FAILED' });
 });
 
-test('retries an empty opening probe before accepting a playable segment', async () => {
-  let inspections = 0, position = 2;
-  const job = { id: 'job', playbackTracks: [] };
+for (const selectedAudioTrack of [null, 0]) test(`retries ${selectedAudioTrack == null ? 'an empty probe' : 'a video-only probe when audio was selected'}`, async () => {
+  let inspections = 0;
+  const job = { id: 'job', playbackTracks: [], selectedAudioTrack };
+  const video = { codec_type: 'video', start_time: '0' };
+  const audio = { codec_type: 'audio', start_time: '0' };
   await preflightLiveCandidate(job, {}, 0, {
     sessionFactory: async () => ({
       read: async () => Buffer.from('#EXTINF:2.0,'),
-      health: () => ({ position, completed: false }),
+      health: () => ({ position: 2, completed: false }),
       close: async () => {}
     }),
     convert: async () => {},
-    inspect: async () => ++inspections === 1 ? [] : [{ codec_type: 'video', start_time: '0' }],
-    wait: async ms => { if (ms === 2000) position += 8; }
+    inspect: async () => selectedAudioTrack == null
+      ? (++inspections === 1 ? [] : [video])
+      : (++inspections === 1 ? [video] : [video, audio]),
+    wait: async () => {}
   });
   assert.equal(inspections, 2);
 });

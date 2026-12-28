@@ -1,7 +1,9 @@
 import { createHash } from 'node:crypto';
 import { stat } from 'node:fs/promises';
 
-const entries = 'format=duration:stream=index,codec_type,codec_name,pix_fmt,r_frame_rate,avg_frame_rate:stream_tags=language,title,handler_name';
+const streamFields = 'index,codec_type,codec_name,pix_fmt,r_frame_rate,avg_frame_rate';
+const streamTags = 'stream_tags=language,title,handler_name';
+const entries = `format=duration:stream=${streamFields}:${streamTags}`;
 
 // Shortened analysis cannot prove that a later audio stream was not omitted.
 // Reuse only standard-probe metadata for the same verified byte identity instead.
@@ -59,8 +61,16 @@ export function createSourceProbe({ maximumEntries = 64, maximumBytes = 1024 * 1
     cache.delete(key);
     bytes -= cached.bytes;
   };
-  return async function probeSource({ input, execute, signal, source, archives, archiveSource, scope = '', readTimeout = '15000000', inputOptions = [], combined = false, openingSeconds = 20 }) {
+  return async function probeSource({ input, execute, signal, source, archives, archiveSource, scope = '', readTimeout = '15000000', inputOptions = [], combined = false, openingSeconds = 20, headerOnly = false }) {
     signal?.throwIfAborted();
+    if (headerOnly) {
+      // Matroska declares its tracks up front. Do not read clusters for stream
+      // analysis or seek to the tail for cues; this result never enters the cache.
+      const output = await execute(['-v', 'error', '-rw_timeout', readTimeout, '-seekable', '0', '-nofind_stream_info',
+        '-show_entries', `format=format_name,duration:stream=${streamFields},width,height,channels:${streamTags}`, '-of', 'json', input]);
+      signal?.throwIfAborted();
+      return JSON.parse(output);
+    }
     // Packet scans remain fresh: cache hits must never replace the twenty-second
     // timeline check, nor delay ordinary paths' early metadata publication.
     const identity = combined ? null : await contentIdentity(input, source, archives, archiveSource);

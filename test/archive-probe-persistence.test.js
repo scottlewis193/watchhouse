@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, rm, readFile, writeFile, stat } from 'node:fs/promises';
+import { mkdtemp, rm, readFile, readdir, writeFile, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createHash } from 'node:crypto';
@@ -29,13 +29,23 @@ async function fixture(fn) {
   try { await fn(root); } finally { await rm(root, { recursive: true, force: true }); }
 }
 
+async function diskProbes(root) {
+  const directory = join(root, 'records-v3');
+  const probes = [];
+  for (const name of await readdir(directory)) {
+    const path = join(directory, name);
+    const [key, entry] = JSON.parse(await readFile(path, 'utf8'));
+    if (key.startsWith('archive-probe:')) probes.push({ path, key, entry });
+  }
+  return probes;
+}
+
 async function changeProbe(root, change) {
-  const path = join(root, 'records.json');
-  const data = JSON.parse(await readFile(path, 'utf8'));
-  const entry = data.records.find(([key]) => key.startsWith('archive-probe:'));
-  assert.ok(entry, 'the public setter must have saved a probe');
-  change(entry[1].value);
-  await writeFile(path, JSON.stringify(data));
+  const [probe] = await diskProbes(root);
+  assert.ok(probe, 'The public setter must have saved a probe');
+  const { path, key, entry } = probe;
+  change(entry.value, key);
+  await writeFile(path, JSON.stringify([key, entry]));
 }
 
 test('stored archive metadata survives restart without packets, validation flags or credentials', () => fixture(async root => {
@@ -49,8 +59,11 @@ test('stored archive metadata survives restart without packets, validation flags
   assert.deepEqual(saved, metadata);
   saved.tracks[0].label = 'Changed again';
   assert.deepEqual(await restarted.getArchiveProbe(archives, settings, layout), metadata);
-  assert.equal((await stat(join(root, 'records.json'))).mode & 0o777, 0o600);
-  const contents = await readFile(join(root, 'records.json'), 'utf8');
+  const directory = join(root, 'records-v3');
+  const [name] = await readdir(directory);
+  const path = join(directory, name);
+  assert.equal((await stat(path)).mode & 0o777, 0o600);
+  const contents = await readFile(path, 'utf8');
   for (const forbidden of ['packets', 'timelineValidated', 'decodeValidated', settings.usenetPass]) assert.equal(contents.includes(forbidden), false);
 }));
 
@@ -153,11 +166,10 @@ test('corruption, format changes and malformed payloads are misses even after re
     assert.equal(await createPlaybackPersistence(root, options).getArchiveProbe(archives, settings, layout), null);
   }
   await createPlaybackPersistence(root, options).setArchiveProbe(archives, settings, layout, metadata, media);
-  const path = join(root, 'records.json'), data = JSON.parse(await readFile(path, 'utf8'));
-  const [key, entry] = data.records.find(([key]) => key.startsWith('archive-probe:'));
-  entry.value.metadata.videoIndex = -1;
-  entry.value.checksum = createHash('sha256').update(JSON.stringify([key, entry.value.metadata])).digest('hex');
-  await writeFile(path, JSON.stringify(data));
+  await changeProbe(root, (value, key) => {
+    value.metadata.videoIndex = -1;
+    value.checksum = createHash('sha256').update(JSON.stringify([key, value.metadata])).digest('hex');
+  });
   assert.equal(await createPlaybackPersistence(root, options).getArchiveProbe(archives, settings, layout), null);
 }));
 
@@ -243,10 +255,10 @@ test('a probe copied onto a different archive identity fails its checksum', () =
   const otherLayout = { ...layout, name: 'another.mkv' };
   await cache.setArchiveProbe(archives, settings, layout, metadata, media);
   await cache.setArchiveProbe(archives, settings, otherLayout, { ...metadata, duration: 1 }, media);
-  const path = join(root, 'records.json'), data = JSON.parse(await readFile(path, 'utf8'));
-  const probes = data.records.filter(([key]) => key.startsWith('archive-probe:'));
-  probes[1][1].value = structuredClone(probes[0][1].value);
-  await writeFile(path, JSON.stringify(data));
+  const probes = await diskProbes(root);
+  const original = probes.find(({ entry }) => entry.value.metadata.duration === metadata.duration);
+  const other = probes.find(({ entry }) => entry.value.metadata.duration === 1);
+  await writeFile(other.path, JSON.stringify([other.key, original.entry]));
   const restarted = createPlaybackPersistence(root, options);
   assert.deepEqual(await restarted.getArchiveProbe(archives, settings, layout), metadata);
   assert.equal(await restarted.getArchiveProbe(archives, settings, otherLayout), null);
