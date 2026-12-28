@@ -346,19 +346,19 @@ test('a candidate with no first segment fails within the short startup budget', 
   assert.equal(closed, true);
 });
 
-test('a slow-starting converter can pass a longer first-segment budget', async () => {
-  let elapsed = 0, position = 0;
+test('the archive startup budget can accommodate a slower first segment', async () => {
+  let elapsed = 0;
   const job = { id: 'job', playbackTracks: [] };
   const result = await preflightLiveCandidate(job, {}, 0, {
     sessionFactory: async () => ({
       read: async () => Buffer.from(elapsed >= 10000 ? '#EXTINF:2.0,' : '#EXTM3U'),
-      health: () => ({ position, completed: false }),
+      health: () => ({ position: 0, completed: false }),
       close: async () => {}
     }),
     convert: async () => {}, inspect: async () => [{ codec_type: 'video', start_time: '0' }],
     now: () => elapsed,
-    wait: async ms => { elapsed += ms; if (ms >= 2000) position += 8; },
-    firstSegmentMs: 15000
+    wait: async ms => { elapsed += ms; },
+    firstSegmentMs: 20000
   });
   assert.match(result.playlistUrl, /index\.m3u8$/);
   assert.equal(elapsed, 10000);

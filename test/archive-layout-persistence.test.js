@@ -15,16 +15,19 @@ async function fixture(fn) {
   try { await fn(root); } finally { await rm(root, { recursive: true, force: true }); }
 }
 
-test('archive layouts survive restart, isolate full scope and manifest, expire and delete without a plan', () => fixture(async root => {
+test('archive layouts survive restart, isolate provider and manifest, expire and delete without a plan', () => fixture(async root => {
   let time = 100;
   const options = { now: () => time };
   const cache = createPlaybackPersistence(root, options);
   await cache.setArchiveLayout(archives, settings, layout, media);
   const restarted = createPlaybackPersistence(root, options);
   assert.deepEqual(await restarted.getArchiveLayout(archives, settings), layout);
-  for (const change of [{ usenetHost: 'other' }, { usenetPass: 'other' }, { usenetUser: 'other' }, { usenetPort: 119 }, { repairVideoTimeline: true }, { playbackQuality: 'quality' }, { indexerKey: 'other' }]) {
+  for (const change of [{ usenetHost: 'other' }, { usenetPass: 'other' }, { usenetUser: 'other' }, { usenetPort: 119 }]) {
     assert.equal(await restarted.getArchiveLayout(archives, { ...settings, ...change }), null);
   }
+  assert.deepEqual(await restarted.getArchiveLayout(archives, {
+    ...settings, repairVideoTimeline: true, indexerKey: 'other', manualReleaseSelection: true, untaggedAudioTrack: 1
+  }), layout);
   for (const changed of [
     [{ ...archives[0], subject: 'renamed.rar' }],
     [{ ...archives[0], segments: [{ ...archives[0].segments[0], id: 'other' }] }],

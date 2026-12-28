@@ -117,32 +117,16 @@ export function releaseTitleMatches(release, media) {
   });
 }
 
-export function releaseScore(release, media, preferences = {}) {
-  const text = release.title.toLowerCase();
-  const resolution = releaseResolution(release);
-  let score = releaseAudioConfidence(release) * (preferences.playbackQuality === 'quality' ? 5 : 20);
-  const tag = episodeTag(media).toLowerCase();
-  if (tag && text.includes(tag)) score += 120;
-  else if (tag && text.includes(`${media.season}x${String(media.episode).padStart(2, '0')}`)) score += 100;
-  if (media.type !== 'tv' && media.year && text.includes(media.year)) score += 80;
-  if (resolution === 2160) score += preferences.playbackQuality === 'quality' ? 65 : 30;
-  else if (resolution === 1080) score += 40;
-  else if (resolution === 720) score += 25;
-  if (/web[- .]?dl|bluray|blu[- .]?ray/.test(text)) score += 12;
-  const dynamicRange = releaseDynamicRange(release);
-  if (dynamicRange === 'dolby-vision') score -= 50;
-  else if (dynamicRange === 'hdr') score -= 5;
-  if (preferences.playbackQuality !== 'quality') {
-    if (/h[ .]?264|x264|avc/.test(text)) score += 15;
-    if (/x265|hevc|h[ .]?265/.test(text)) score -= 45;
-    if (/av1/.test(text)) score -= 30;
-  }
-  if (preferences.playbackQuality === 'fast') {
-    if (/\.mp4\b|web[- .]?dl.*h[ .]?264|x264/.test(text)) score += 60;
-    if (/rar|7z|zip/.test(text)) score -= 80;
-    if (resolution === 2160) score -= 35;
-  }
-  if (/cam|telesync|ts\b/.test(text)) score -= 100;
+function releaseEpisodeTier(title, media) {
+  const episode = title.match(/(?:^|[\W_])(?:s(\d{1,2})[ ._-]*e(\d{1,3})|(\d{1,2})x(\d{1,3}))(?!\d)/i);
+  return episode && Number(episode[1] ?? episode[3]) === Number(media.season)
+    && Number(episode[2] ?? episode[4]) === Number(media.episode) ? 0 : 1;
+}
+
+function releaseMatchScore(release, media) {
+  const title = release.title.toLowerCase();
+  let score = releaseAudioConfidence(release);
+  if (media.type !== 'tv' && media.year && title.includes(media.year)) score += 16;
   return score;
 }
 
@@ -192,8 +176,7 @@ const QUALITY_BITRATE_BANDS = {
   720: { minimum: [2.5, 2.5, 1.5, 1.2], maximum: 20, remuxMaximum: 40 }
 };
 
-function qualityCodec(release) {
-  const title = String(release?.title || '');
+function qualityCodec(title) {
   if (/(?:^|[\W_])av1(?:$|[\W_])/i.test(title)) return 3;
   if (/(?:^|[\W_])(?:hevc|[hx][ ._-]?265)(?:$|[\W_])/i.test(title)) return 2;
   if (/(?:^|[\W_])(?:avc|[hx][ ._-]?264)(?:$|[\W_])/i.test(title)) return 1;
@@ -227,14 +210,14 @@ function qualityBitrateTier(release, media) {
   const bitrate = qualityBitrate(release, media);
   const band = QUALITY_BITRATE_BANDS[releaseResolution(release)];
   if (bitrate === null || !band) return 1;
-  if (bitrate < band.minimum[qualityCodec(release)]) return 3;
+  if (bitrate < band.minimum[qualityCodec(release.title)]) return 3;
   if (bitrate > (qualitySource(release) === 0 ? band.remuxMaximum : band.maximum)) return 2;
   return 0;
 }
 
 export function releaseQuality(release, media) {
   const resolution = releaseResolution(release);
-  const codec = QUALITY_CODECS[qualityCodec(release)];
+  const codec = QUALITY_CODECS[qualityCodec(release?.title)];
   const source = QUALITY_SOURCES[qualitySource(release)];
   const bitrateMbps = qualityBitrate(release, media);
   const bitrateTier = QUALITY_BITRATE_TIERS[qualityBitrateTier(release, media)];
@@ -250,43 +233,68 @@ export function releaseQuality(release, media) {
   };
 }
 
-// Soft tiers keep every release available. Best uses bitrate bands; the other
-// presets retain their existing GiB/hour limits.
-export function releaseSizeTier(release, media, preferences = {}) {
-  if (preferences.manualReleaseSelection) return 0;
-  if (preferences.playbackQuality === 'quality') return qualityBitrateTier(release, media);
-  const size = Number(release.size);
-  if (!Number.isFinite(size) || size <= 0) return 1;
-  const duration = Number(media.durationHint);
-  const hours = Number.isFinite(duration) && duration > 0
-    ? duration / 3600 : media.type === 'tv' ? 0.75 : 2;
-  const gibPerHour = { fast: 2, balanced: 4 }[preferences.playbackQuality] || 4;
-  return size <= gibPerHour * hours * 1024 ** 3 ? 0 : 2;
+function releaseArchiveKind(title) {
+  // Split ZIP is not a supported progressive layout. A single ZIP or 7z,
+  // split 7z, and RAR can still stream if their actual layout permits it.
+  if (/\.(?:zip\.\d{3,}|z\d\d)\b/i.test(title)) return 'download';
+  if (/\.(?:rar|r\d\d|7z|zip)\b/i.test(title)) return 'archive';
+  return null;
 }
 
-export function rankReleases(releases, media, preferences) {
-  const target = { '2160p': 2160, '1080p': 1080, '720p': 720 }[preferences?.targetResolution] || 0;
-  const best = preferences?.playbackQuality === 'quality';
+export function releasePlaybackTier(release) {
+  const { title } = release;
+  const archive = releaseArchiveKind(title);
+  if (archive) return archive === 'download' ? 2 : 1;
+  // Most indexers omit the container. An H.264 tag is enough to predict
+  // remuxing, but the file and opening checks still decide at playback time.
+  const subject = /\.(?:mkv|mp4|m4v|mov|webm)(?:"|\s|$)/i.test(title) ? title : 'candidate.mkv';
+  return playbackStrategy(subject, title) === 'remux' ? 0 : 1;
+}
+
+function releasePreference(release, media, { manualReleaseSelection = false, allowUnverifiedAnimeAudio = false }) {
+  const episode = media.season && media.episode ? releaseEpisodeTier(release.title, media) : 0;
+  const source = qualitySource(release);
+  const bitrate = qualityBitrateTier(release, media);
+  const resolution = -releaseResolution(release);
+  const match = -releaseMatchScore(release, media);
+  const audio = allowUnverifiedAnimeAudio && !englishAudioRelease(release) ? 1 : 0;
+  if (manualReleaseSelection) return [episode, audio, Number(source === 7), resolution, source, bitrate, match];
+  const playback = releasePlaybackTier(release);
+  // Put estimated bandwidth risks behind ordinary candidates, then prefer
+  // video copy. Within that path, favour a known good encode over an unknown
+  // or heavily compressed one before using resolution as a quality signal.
+  return [
+    episode, audio, Number(source === 7), Number(playback === 2),
+    Number(bitrate === 2), playback, bitrate === 3 ? 2 : Number(bitrate === 1), resolution, source, match
+  ];
+}
+
+// Provider hints may break ties, but must not change the playback or quality policy.
+export function releasePreferenceKey(release, media, preferences = {}) {
+  return releasePreference(release, media, preferences).join(':');
+}
+
+export function rankReleases(releases, media, preferences = {}) {
   return releases
-    .filter(release => releaseTitleMatches(release, media))
-    .filter(release => englishAudioRelease(release) || preferences?.allowUnverifiedAnimeAudio && unverifiedAnimeAudioRelease(release))
-    .filter(release => releaseDynamicRange(release) === 'sdr')
-    .filter(release => !target || releaseResolution(release) <= target)
-    .sort((a, b) => (preferences?.allowUnverifiedAnimeAudio ? Number(englishAudioRelease(b)) - Number(englishAudioRelease(a)) : 0)
-      || (best
-        ? releaseResolution(b) - releaseResolution(a)
-          || qualitySource(a) - qualitySource(b)
-          || qualityBitrateTier(a, media) - qualityBitrateTier(b, media)
-        : releaseSizeTier(a, media, preferences) - releaseSizeTier(b, media, preferences)
-          || (target ? releaseResolution(b) - releaseResolution(a) : 0))
-      || releaseScore(b, media, preferences) - releaseScore(a, media, preferences));
+    .filter(release => releaseTitleMatches(release, media)
+      && (englishAudioRelease(release) || preferences.allowUnverifiedAnimeAudio && unverifiedAnimeAudioRelease(release))
+      && releaseDynamicRange(release) === 'sdr')
+    .map(release => ({ release, order: releasePreference(release, media, preferences) }))
+    .sort((a, b) => {
+      for (let index = 0; index < a.order.length; index++) {
+        if (a.order[index] !== b.order[index]) return a.order[index] - b.order[index];
+      }
+      return 0;
+    })
+    .map(({ release }) => release);
 }
 
 export function releaseReadiness(release) {
-  const title = release.title.toLowerCase();
-  if (/\.part\d+\.rar|\.rar\b|\.r\d\d\b|\.7z|\.zip\b/.test(title)) return { kind: 'download', label: 'Download first' };
-  if (/\.mp4\b|\.m4v\b|\.mov\b|\.webm\b/.test(title) && !/hevc|x265|h[ .]?265|av1/.test(title) && releaseDynamicRange(release) === 'sdr') return { kind: 'direct', label: 'Likely direct' };
-  if (releaseDynamicRange(release) !== 'sdr' || /\.mkv\b|hevc|x265|h[ .]?265|av1/.test(title)) return { kind: 'convert', label: 'Live conversion' };
+  const archive = releaseArchiveKind(release.title);
+  if (archive === 'download') return { kind: 'download', label: 'Download first' };
+  if (archive) return { kind: 'check', label: 'Archive — checking on start' };
+  if (releasePlaybackTier(release) === 0) return { kind: 'direct', label: 'Likely no video re-encode' };
+  if (releaseDynamicRange(release) !== 'sdr' || qualityCodec(release.title) >= 2 || /\.webm\b/i.test(release.title)) return { kind: 'convert', label: 'Live conversion' };
   return { kind: 'check', label: 'Checking on start' };
 }
 
@@ -299,10 +307,10 @@ export function releaseDynamicRange(release) {
 
 export function playbackStrategy(subject, releaseTitle = '') {
   const extension = (subject.match(/\.(mkv|mp4|m4v|mov|webm)(?:\"|\s|$)/i) || [])[1]?.toLowerCase();
-  const description = `${subject} ${releaseTitle}`.toLowerCase();
-  if (releaseDynamicRange(description) !== 'sdr') return 'transcode';
-  if (extension === 'webm') return 'transcode';
-  if (['mp4', 'm4v', 'mov'].includes(extension) && !/hevc|h[ .]?265|x265|av1/.test(description)) return 'remux';
-  if (extension === 'mkv' && /h[ .]?264|x264|avc/.test(description)) return 'remux';
+  const description = `${subject} ${releaseTitle}`;
+  if (releaseDynamicRange(description) !== 'sdr' || extension === 'webm') return 'transcode';
+  const codec = qualityCodec(description);
+  if ((extension === 'mp4' || extension === 'm4v' || extension === 'mov') && codec < 2) return 'remux';
+  if (extension === 'mkv' && codec === 1) return 'remux';
   return 'transcode';
 }

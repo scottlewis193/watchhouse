@@ -1,14 +1,39 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, rm, readdir, writeFile } from 'node:fs/promises';
+import { mkdtemp, rm, readdir, readFile, writeFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createPlaybackPersistence } from '../src/lib/server/playback-persistence.js';
+import { offlineMediaKey } from '../src/lib/offline.js';
+
+test('the previous release ranking does not supply cached selections after upgrade', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'resume-ranking-upgrade-'));
+  const settings = { usenetHost: 'provider' }, path = join(root, 'records.json');
+  const legacyScope = createHash('sha256').update(JSON.stringify([
+    5, 'provider', 563, undefined, undefined, undefined, undefined, 'balanced', 'auto', 2, false, false, undefined, undefined
+  ])).digest('hex');
+  const direct = { file: { subject: 'movie.mp4', segments: [{ id: 'one', decodedBytes: 4 }] }, release: 'Old direct', strategy: 'raw' };
+  const torrent = { torrentSource: { infoHash: 'saved' } };
+  const entries = [[{ type: 'movie', id: 1 }, direct], [{ type: 'movie', id: 2 }, torrent]];
+  const previous = entries.map(([media, value]) => [`plan:${offlineMediaKey(media)}:${legacyScope}`, { value }]);
+  try {
+    await writeFile(path, JSON.stringify({ version: 2, records: previous }));
+    const cache = createPlaybackPersistence(root);
+    for (const [media, plan] of entries) {
+      assert.equal(await cache.getPlan(media, settings), null);
+      await cache.setPlan(media, settings, plan);
+      assert.deepEqual(await cache.getPlan(media, settings), plan);
+    }
+    const saved = new Map(JSON.parse(await readFile(path, 'utf8')).records);
+    for (const [key, entry] of previous) assert.deepEqual(saved.get(key), entry);
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
 
 test('release selections and validated metadata survive restart indefinitely while video bytes expire', async () => {
   const root = await mkdtemp(join(tmpdir(), 'resume-cache-'));
   let time = Date.now();
-  const options = { now: () => time }, settings = { usenetHost: 'provider', playbackQuality: 'quality', cacheRetentionHours: 1 };
+  const options = { now: () => time }, settings = { usenetHost: 'provider', cacheRetentionHours: 1 };
   const media = { type: 'movie', id: 1 }, file = { subject: 'movie.mp4', segments: [{ id: 'one', decodedBytes: 4 }] };
   const torrentMedia = { type: 'movie', id: 2 };
   const torrentSource = { kind: 'torrent', version: 1, infoHash: 'a'.repeat(40), torrent: 'saved-metadata', file: { index: 0, path: 'movie.mp4', size: 100 } };
@@ -23,7 +48,7 @@ test('release selections and validated metadata survive restart indefinitely whi
     assert.equal(plan.release, 'One');
     assert.deepEqual(await restarted.getProbe(plan.file, settings), { audioIndex: 1, duration: 100 });
     assert.equal((await restarted.getSegment(plan.file, 0, settings)).toString(), 'ABCD');
-    for (const changed of [{ playbackQuality: 'fast' }, { targetResolution: '2160p' }, { usenetPass: 'changed' }, { untaggedAudioTrack: 1 }, { indexerKey: 'changed' }, { manualReleaseSelection: true }, { repairVideoTimeline: true }]) {
+    for (const changed of [{ usenetPass: 'changed' }, { untaggedAudioTrack: 1 }, { indexerKey: 'changed' }, { manualReleaseSelection: true }, { repairVideoTimeline: true }]) {
       assert.equal(await restarted.getPlan(media, { ...settings, ...changed }), null);
       assert.equal(await restarted.getProbe(file, { ...settings, ...changed }), null);
     }

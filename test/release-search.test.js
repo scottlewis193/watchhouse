@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { catalogueAlternativeTitles, findReleases } from '../src/lib/server/streamer.js';
-import { rankReleases, releaseQuality, releaseSizeTier } from '../media.js';
+import { rankReleases, releaseQuality } from '../media.js';
 const media = { type: 'tv', title: 'Silo', season: 1, episode: 1 };
 const settings = { indexerUrl: 'https://indexer.example', indexerKey: 'test' };
 const xml = (start, count, total) => `<rss><newznab:response offset="${start}" total="${total}" />${Array.from({length:count}, (_, i) => `<item><title>Silo.S01E01.1080p.H264.Release${start+i}</title><enclosure url="https://indexer.example/nzb/${start+i}" /></item>`).join('')}</rss>`;
@@ -108,70 +108,35 @@ test('Silo episode search reports an indexer account error instead of no release
   }), /Indexer error 106: Account Flagged - Logon To View Reason/);
   assert.equal(calls, 1);
 });
-test('automatic search orders target resolution before lower fallbacks while manual search shows every release', async () => {
+test('automatic search prioritises remuxable releases without hiding higher-resolution manual choices', async () => {
   const titles = ['Silo.S01E01.720p.H264', 'Silo.S01E01.1080p.H264', 'Silo.S01E01.2160p.HEVC'];
   const request = async () => ({ ok: true, text: async () => `<rss><newznab:response offset="0" total="3" />${titles.map((title, i) => `<item><title>${title}</title><enclosure url="https://indexer.example/nzb/${i}" /></item>`).join('')}</rss>` });
-  const target = await findReleases({ ...settings, targetResolution: '2160p' }, media, true, { request });
-  assert.deepEqual(target.map(release => release.title), [...titles].reverse());
-  const capped = await findReleases({ ...settings, targetResolution: '1080p' }, media, true, { request });
-  assert.deepEqual(capped.map(release => release.title), titles.slice(0, 2).reverse());
-  const manual = await findReleases({ ...settings, playbackQuality: 'quality', targetResolution: '720p', manualReleaseSelection: true }, media, true, { request });
+  const automatic = await findReleases(settings, media, true, { request });
+  assert.deepEqual(automatic.map(release => release.title), [titles[1], titles[0], titles[2]]);
+  const manual = await findReleases({ ...settings, manualReleaseSelection: true }, media, true, { request });
   assert.deepEqual(manual.map(release => release.title), [...titles].reverse());
 });
 
-test('automatic presets rank size fallbacks without hiding manual choices', async () => {
-  const movie = { type: 'movie', title: 'Film', year: '2024', durationHint: 3600 };
-  const sizes = [7, 5, 3, 0, 1];
-  const titles = sizes.map(size => `Film.2024.1080p.WEB-DL.H264.Release${size}`);
-  const request = async () => new Response(`<rss>${titles.map((title, index) =>
-    `<item><title>${title}</title><enclosure url="https://indexer.example/${index}" length="${sizes[index] * 1024 ** 3}"/></item>`).join('')}</rss>`);
-  for (const [playbackQuality, order] of [
-    ['fast', [4, 3, 0, 1, 2]],
-    ['balanced', [2, 4, 3, 0, 1]],
-    ['quality', [0, 1, 2, 3, 4]]
-  ]) {
-    const automatic = await findReleases({ ...settings, playbackQuality }, movie, true, { request });
-    assert.deepEqual(automatic.map(release => release.title), order.map(index => titles[index]));
-    const manual = await findReleases({ ...settings, playbackQuality, manualReleaseSelection: true }, movie, true, { request });
-    assert.deepEqual(manual.map(release => release.title), titles);
-  }
+test('automatic ranking picks compatible 4K only when its estimated bandwidth fits', () => {
+  const movie = { type: 'movie', title: 'Film', durationHint: 3600 };
+  const fullHd = { title: 'Film.1080p.BluRay.H264', size: 6e9 };
+  const uhd = { title: 'Film.2160p.WEB-DL.H264', size: 14e9 };
+  const oversized = { title: 'Film.2160p.BluRay.H264', size: 60e9 };
+  const unknown = { title: 'Film.2160p.H264' };
+  assert.deepEqual(rankReleases([oversized, unknown, fullHd, uhd], movie), [uhd, fullHd, unknown, oversized]);
+  assert.deepEqual(rankReleases([oversized, unknown, fullHd, uhd], { ...movie, durationHint: 7200 }), [oversized, uhd, fullHd, unknown]);
 });
 
-test('size deferral scales with runtime, includes the exact cap, and treats invalid sizes as unknown', () => {
-  const large = { title: 'Silo.S01E01.2160p.H264', size: 4 * 1024 ** 3 };
-  const small = { title: 'Silo.S01E01.1080p.H264', size: 1024 ** 3 };
-  const unknown = { title: 'Silo.S01E01.2160p.HEVC', size: 0 };
-  const preferences = { playbackQuality: 'fast', targetResolution: '2160p' };
-  for (const [selection, expected] of [
-    [{ ...media, durationHint: 1800 }, [small, unknown, large]],
-    [{ ...media, durationHint: 7200 }, [large, small, unknown]],
-    [{ ...media, durationHint: '7200' }, [large, small, unknown]],
-    [{ ...media, durationHint: 0 }, [small, unknown, large]],
-    [{ ...media, durationHint: -1 }, [small, unknown, large]],
-    [{ ...media, durationHint: Infinity }, [small, unknown, large]],
-    [{ ...media, type: 'movie', durationHint: NaN }, [large, small, unknown]]
-  ]) {
-    assert.deepEqual(rankReleases([large, unknown, small], selection, preferences), expected);
-  }
-  for (const size of [undefined, 0, -1, NaN, Infinity]) {
-    const invalid = { ...large, size };
-    assert.deepEqual(rankReleases([invalid, small], media, preferences), [small, invalid]);
-  }
+test('automatic ranking retains live conversion and archives as fallbacks', () => {
+  const movie = { type: 'movie', title: 'Film', durationHint: 3600 };
+  const direct = { title: 'Film.1080p.BluRay.H264.mkv', size: 4e9 };
+  const encoded = { title: 'Film.2160p.WEB-DL.HEVC', size: 12e9 };
+  const archived = { title: 'Film.1080p.WEB-DL.H264.part01.rar', size: 4e9 };
+  const download = { title: 'Film.2160p.BluRay.H264.zip.001', size: 12e9 };
+  assert.deepEqual(rankReleases([download, archived, encoded, direct], movie), [direct, encoded, archived, download]);
 });
 
-test('Best ranks known output resolution before source and size, with requested resolution as a ceiling', () => {
-  const movie = { type: 'movie', title: 'Film', durationHint: 7200 };
-  const fullHd = { title: 'Film.1080p.BluRay.REMUX.H264', size: 8 * 1024 ** 3 };
-  const uhd = { title: 'Film.2160p.WEB-DL.HEVC', size: 20 * 1024 ** 3 };
-  const unknown = { title: 'Film.BluRay.REMUX.H264', size: 40 * 1024 ** 3 };
-  const downscale = { title: 'Film.1080p.UHD.BluRay.x265', size: 12 * 1024 ** 3 };
-  const preferences = { playbackQuality: 'quality' };
-  assert.deepEqual(rankReleases([unknown, fullHd, downscale, uhd], movie, preferences), [uhd, fullHd, downscale, unknown]);
-  assert.deepEqual(rankReleases([unknown, fullHd, uhd], movie, { ...preferences, targetResolution: '1080p' }), [fullHd, unknown]);
-  assert.deepEqual(rankReleases([unknown, fullHd, uhd], movie, { ...preferences, targetResolution: '2160p' }), [uhd, fullHd, unknown]);
-});
-
-test('Best prefers source provenance then adequate bitrate, without rewarding unlimited size', () => {
+test('automatic ranking prioritises source provenance within a bitrate fit', () => {
   const movie = { type: 'movie', title: 'Film', durationHint: 3600 };
   const remux = { title: 'Film.2160p.BluRay.REMUX.HEVC', size: 50e9 };
   const bluray = { title: 'Film.2160p.BluRay.HEVC', size: 8e9 };
@@ -182,14 +147,13 @@ test('Best prefers source provenance then adequate bitrate, without rewarding un
   const unknown = { title: 'Film.2160p.WEB-DL.HEVC.Unknown' };
   const webrip = { title: 'Film.2160p.WEBRip.HEVC', size: 8e9 };
   const releases = [low, preferred, larger, high, unknown, webrip, bluray, remux];
-  assert.deepEqual(rankReleases(releases, movie, { playbackQuality: 'quality' }),
-    [remux, bluray, preferred, larger, unknown, high, low, webrip]);
-  assert.deepEqual(rankReleases([larger, preferred], movie, { playbackQuality: 'quality' }), [larger, preferred]);
-  assert.deepEqual(rankReleases(releases, movie, { playbackQuality: 'quality', manualReleaseSelection: true }),
+  assert.deepEqual(rankReleases(releases, movie),
+    [remux, bluray, preferred, larger, webrip, unknown, low, high]);
+  assert.deepEqual(rankReleases(releases, movie, { manualReleaseSelection: true }),
     [remux, bluray, preferred, larger, unknown, high, low, webrip]);
 });
 
-test('Best judges efficient codecs by their own bitrate bands, not a blanket file-size cap', () => {
+test('estimates efficient codecs by their own bitrate bands, not a blanket file-size cap', () => {
   const movie = { type: 'movie', title: 'Film', durationHint: 3600 };
   const avc = { title: 'Film.2160p.WEB-DL.H264', size: 3.6e9 };
   const hevc = { title: 'Film.2160p.WEB-DL.H265', size: 3.6e9 };
@@ -198,9 +162,8 @@ test('Best judges efficient codecs by their own bitrate bands, not a blanket fil
   assert.equal(releaseQuality(avc, movie).bitrateTier, 'low');
   assert.equal(releaseQuality(hevc, movie).bitrateTier, 'preferred');
   assert.equal(releaseQuality(av1, movie).bitrateTier, 'preferred');
-  assert.deepEqual(rankReleases([avc, hevc, av1], movie, { playbackQuality: 'quality' }), [hevc, av1, avc]);
-  assert.deepEqual(rankReleases([adequateAvc, hevc], movie, { playbackQuality: 'quality' }), [adequateAvc, hevc]);
-  assert.equal(releaseSizeTier(adequateAvc, movie, { playbackQuality: 'quality' }), 0);
+  assert.deepEqual(rankReleases([avc, hevc, av1], movie, { manualReleaseSelection: true }), [hevc, av1, avc]);
+  assert.deepEqual(rankReleases([hevc, adequateAvc], movie), [adequateAvc, hevc]);
 });
 
 test('quality summaries expose estimated total bitrate, title provenance and low-bitrate warnings', () => {
@@ -242,7 +205,7 @@ test('quality metadata and ranking retain unknown sizes and label fallback runti
     assert.equal(quality.bitrateEstimated, false);
     assert.equal(quality.bitrateTier, 'unknown');
     assert.match(quality.summary, /Total bitrate unknown/);
-    assert.deepEqual(rankReleases([low, unknown, release], movie, { playbackQuality: 'quality' }), [release, unknown, low]);
+    assert.deepEqual(rankReleases([low, unknown, release], movie), [release, unknown, low]);
   }
   const unknown = releaseQuality({ title: 'Film', size: 9e9 }, movie);
   assert.equal(unknown.codec, 'Unknown');
@@ -266,7 +229,7 @@ test('quality bitrate bands include exact boundaries across resolutions and code
   }
 });
 
-test('Best retains English, SDR and title filtering for automatic and manual choices', () => {
+test('ranking retains English, SDR and title filtering for automatic and manual choices', () => {
   const movie = { type: 'movie', title: 'Film', durationHint: 7200 };
   const valid = { title: 'Film.2160p.WEB-DL.English.HEVC', size: 9e9 };
   const releases = [
@@ -277,7 +240,7 @@ test('Best retains English, SDR and title filtering for automatic and manual cho
     valid
   ];
   for (const manualReleaseSelection of [false, true]) {
-    assert.deepEqual(rankReleases(releases, movie, { playbackQuality: 'quality', manualReleaseSelection }), [valid]);
+    assert.deepEqual(rankReleases(releases, movie, { manualReleaseSelection }), [valid]);
   }
 });
 
@@ -285,7 +248,7 @@ test('automatic and manual searches omit HDR releases that need CPU tone mapping
   const titles = ['Silo.S01E01.2160p.HDR10.HEVC', 'Silo.S01E01.2160p.SDR.HEVC', 'Silo.S01E01.1080p.H264'];
   const request = async () => ({ ok: true, text: async () => `<rss><newznab:response offset="0" total="3" />${titles.map((title, i) => `<item><title>${title}</title><enclosure url="https://indexer.example/nzb/${i}" /></item>`).join('')}</rss>` });
   for (const manualReleaseSelection of [false, true]) {
-    const releases = await findReleases({ ...settings, targetResolution: '2160p', manualReleaseSelection }, media, true, { request });
+    const releases = await findReleases({ ...settings, manualReleaseSelection }, media, true, { request });
     assert.deepEqual(new Set(releases.map(release => release.title)), new Set([titles[1], titles[2]]));
   }
 });

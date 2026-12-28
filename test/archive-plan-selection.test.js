@@ -7,7 +7,7 @@ import { preparePlayback, createPlaybackPlanCache } from '../src/lib/server/stre
 import { createPlaybackPersistence } from '../src/lib/server/playback-persistence.js';
 
 const media = { type: 'movie', id: 1, title: 'Film', year: '2024' };
-const settings = { usenetHost: 'fixture', playbackQuality: 'quality', targetResolution: '1080p', maxConnections: 4 };
+const settings = { usenetHost: 'fixture', maxConnections: 4 };
 const archives = [{ subject: 'film.part1.rar', segments: [{ id: 'volume@fixture', number: 1, bytes: 1000 }] }];
 const release = 'Film.2024.1080p.BluRay.x264-Saved';
 const health = { has: async () => false, get: async () => null, reject: async () => {} };
@@ -15,12 +15,14 @@ const source = () => ({ randomAccess: true, complete: true, closed: false, failu
 
 for (const fails of [false, true]) test(`saved successful archive ${fails ? 'falls back to search after fresh validation fails' : 'opens and validates before any search'}`, async () => {
   const root = await mkdtemp(join(tmpdir(), 'archive-plan-selection-'));
+  let saving;
   try {
     await createPlaybackPersistence(root).setPlan(media, settings, { archives, release, strategy: 'remux' });
     const persistence = createPlaybackPersistence(root), calls = [], opened = source();
     const job = { id: 'fixture', media, events: [] };
     await preparePlayback(job, settings, {
-      persistence, health, plans: createPlaybackPlanCache(), archivePlans: { get() { return null; }, delete() {} }, hints: null,
+      persistence: { ...persistence, setPlan: (...args) => saving = persistence.setPlan(...args) },
+      health, plans: createPlaybackPlanCache(), archivePlans: { get() { return null; }, delete() {} }, hints: null,
       progressive: async (job, _settings, saved) => {
         calls.push('open'); assert.deepEqual(saved, archives);
         Object.assign(job, { archiveSource: opened, progressiveArchive: true, file: { subject: 'film.mkv' }, strategy: 'remux', mode: 'direct' });
@@ -37,19 +39,60 @@ for (const fails of [false, true]) test(`saved successful archive ${fails ? 'fal
     assert.equal(job.release, fails ? 'Film.2024.1080p.BluRay.x264-Fallback' : release);
     assert.equal(opened.closed, fails);
     if (!fails) assert.ok(job.events.some(event => event.activity === 'persistent-archive-plan-hit'));
-  } finally { await rm(root, { recursive: true, force: true }); }
+  } finally {
+    try { await saving; }
+    finally { await rm(root, { recursive: true, force: true }); }
+  }
+});
+
+for (const isArchive of [false, true]) test(`validated Usenet ${isArchive ? 'archive' : 'standalone file'} plays while its disk save is pending`, async () => {
+  const job = { id: 'fixture', media, events: [] };
+  let finishWrite, reportSaving;
+  const write = new Promise(resolve => { finishWrite = resolve; });
+  const saving = new Promise(resolve => { reportSaving = resolve; });
+  const preparedSession = { sessionUrl: '/prepared' };
+  const preparation = preparePlayback(job, settings, {
+    persistence: {
+      getPlan: async () => null,
+      setPlan: async (_media, _settings, plan) => { reportSaving(plan); await write; }
+    },
+    plans: createPlaybackPlanCache(), health, hints: null,
+    archivePlans: { get() { return null; }, delete() {} },
+    search: async () => [{ title: release }],
+    load: async () => `<nzb><file subject="film.${isArchive ? 'part1.rar' : 'mkv'}"><segments><segment bytes="1000" number="1">video@fixture</segment></segments></file></nzb>`,
+    check: async () => Buffer.from('opening'),
+    progressive: async candidate => {
+      Object.assign(candidate, { archiveSource: source(), progressiveArchive: true, file: { subject: 'film.mkv' }, strategy: 'remux', mode: 'direct' });
+      return true;
+    },
+    preflight: async candidate => {
+      assert.equal(candidate.status, 'selecting');
+      return preparedSession;
+    },
+    cache: async () => assert.fail('Must stream without downloading the release')
+  });
+  try {
+    const plan = await Promise.race([saving, preparation.then(() => assert.fail('No validated source was saved'))]);
+    assert.equal(plan.release, release);
+    assert.equal(job.status, 'ready');
+    assert.equal(job.preparedSession, preparedSession);
+  } finally {
+    finishWrite();
+    await preparation;
+  }
 });
 
 test('a validated fallback archive survives restart for resume without another release search', async () => {
   const root = await mkdtemp(join(tmpdir(), 'archive-fallback-resume-'));
-  const policy = { ...settings, targetResolution: '2160p', playbackQuality: 'fast' };
   let searches = 0;
   const starts = [];
   try {
     for (const start of [0, 30]) {
       const job = { id: `resume-${start}`, media, selectionStart: start, events: [] };
-      await preparePlayback(job, policy, {
-        persistence: createPlaybackPersistence(root), plans: createPlaybackPlanCache(), health,
+      const persistence = createPlaybackPersistence(root);
+      let saving;
+      await preparePlayback(job, settings, {
+        persistence: { ...persistence, setPlan: (...args) => saving = persistence.setPlan(...args) }, plans: createPlaybackPlanCache(), health,
         archivePlans: { get() { return null; }, delete() {} }, hints: null,
         search: async () => { searches++; return [{ title: release }]; },
         load: async () => '<nzb><file subject="film.part1.rar"><segments><segment bytes="1000" number="1">volume@fixture</segment></segments></file></nzb>',
@@ -66,6 +109,8 @@ test('a validated fallback archive survives restart for resume without another r
       assert.equal(job.status, 'ready');
       assert.equal(job.release, release);
       assert.equal(job.preparedSession.start, start);
+      // Restart after the background save has finished.
+      await saving;
     }
     assert.equal(searches, 1, 'resume must reopen the validated fallback rather than search again');
     assert.deepEqual(starts, [0, 30], 'the saved source must still pass fresh validation at the resumed position');

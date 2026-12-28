@@ -13,7 +13,7 @@ const run = promisify(execFile);
 test('cold growing Matroska resumes by seeking through available bytes with matching video and audio', { timeout: 30000 }, async () => {
   const root = await mkdtemp(join(tmpdir(), 'archive-forward-seek-'));
   const media = { type: 'movie', id: 910041, title: 'Forward seek fixture' };
-  const settings = { usenetHost: 'fixture', targetResolution: '2160p', playbackQuality: 'fast' };
+  const settings = { usenetHost: 'fixture' };
   let server, session, baseline;
   try {
     const input = join(root, 'source.mkv');

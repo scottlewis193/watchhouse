@@ -12,7 +12,7 @@ for (const origin of [0, 40]) {
   test(`retained video from ${origin}s resumes without selection, conversion or a shifted media clock`, async () => {
     const root = await mkdtemp(join(tmpdir(), 'warm-hls-resume-'));
     const media = { type: 'movie', id: 910043 + origin, title: 'Warm resume fixture', year: '2024' };
-    const settings = { targetResolution: '2160p', playbackQuality: 'fast' };
+    const settings = {};
     const original = { id: `warm-original-${origin}`, media, events: [], status: 'ready', mode: 'direct', strategy: 'transcode', release: 'Fixture.1080p.SDR', releaseKey: 'warm-fixture', sourceDuration: origin + 24 };
     let session, encodes = 0, completion;
     try {
@@ -31,7 +31,7 @@ for (const origin of [0, 40]) {
       const segment = await session.read('segment-000002.m4s');
       const oldSessionUrl = original.preparedSession.sessionUrl;
       session.detach();
-      const misses = [[{ ...settings, targetResolution: '720p' }, origin + 5.125], [settings, origin + 24]];
+      const misses = [[{ ...settings, untaggedAudioTrack: 1 }, origin + 5.125], [settings, origin + 24]];
       if (origin) misses.push([settings, origin - 1]);
       for (const [changedSettings, position] of misses) {
         let searched = false;

@@ -5,7 +5,7 @@ import { EventEmitter } from 'node:events';
 import { BoundedTorrentStore, createTorrentStreaming, torrentByteRange, torrentFileSelection, torrentSearchResults } from '../src/lib/server/torrent-streaming.js';
 
 const media = { type: 'tv', title: 'Silo', season: 1, episode: 2 };
-const settings = { torrentIndexerUrl: 'https://indexer.example/api', torrentIndexerKey: 'secret', targetResolution: '1080p', playbackQuality: 'fast' };
+const settings = { torrentIndexerUrl: 'https://indexer.example/api', torrentIndexerKey: 'secret' };
 const video = (path, offset = 0, length = 100) => ({ path, name: path.split('/').at(-1), offset, length });
 const metadata = files => ({ pieceLength: 16384, files });
 const storeCall = (store, name, ...args) => new Promise((resolve, reject) => store[name](...args, (error, value) => error ? reject(error) : resolve(value)));
@@ -81,7 +81,7 @@ test('piece cache refuses writes beyond its hard cap and releases all pieces on 
   await assert.rejects(storeCall(store, 'get', 0, {}), /not cached/);
 });
 
-test('Torznab search honours active ranking preferences without creating torrent download clients', async () => {
+test('Torznab search ranks playable SDR results without creating torrent download clients', async () => {
   let clients = 0;
   const service = createTorrentStreaming({
     createClient: async () => { clients++; throw new Error('Search must not connect to peers.'); },
@@ -92,27 +92,28 @@ test('Torznab search honours active ranking preferences without creating torrent
     }
   });
   try {
-    assert.deepEqual((await service.search(media, settings)).map(release => release.title), ['Silo.S01E02.1080p.x264', 'Silo.S01E02.720p.x264']);
+    assert.deepEqual((await service.search(media, settings)).map(release => release.title), [
+      'Silo.S01E02.1080p.x264', 'Silo.S01E02.720p.x264', 'Silo.S01E02.2160p.HEVC'
+    ]);
     assert.equal(clients, 0);
     assert.throws(() => torrentSearchResults('<error code="100" description="Bad key"/>'), /Bad key/);
   } finally { await service.close(); }
 });
 
-test('torrent swarm health outranks generic release-score bonuses within the same playback preference tier', async () => {
-  const shrinking = { type: 'tv', title: 'Shrinking', season: 2, episode: 4 };
+test('torrent swarm health breaks an exact release ranking tie', async () => {
   const releases = [
-    ['Shrinking S02E04 Ci Sei Cascato ITA ENG 1080p ATVP WEB DL DDP5 1 Atmos H 264 MeM GP mkv', 40],
-    ['Shrinking S02E04 1080p WEB H264 SuccessfulCrab[TGx]', 517]
+    ['Silo.S01E02.1080p.WEB-DL.H264.First', 40],
+    ['Silo.S01E02.1080p.WEB-DL.H264.Second', 517]
   ];
   const service = createTorrentStreaming({
     request: async () => new Response(`<rss>${releases.map(([title, seeders], index) => `<item><title>${title}</title><torznab:attr name="seeders" value="${seeders}"/><enclosure url="https://indexer.example/${index}"/></item>`).join('')}</rss>`)
   });
   try {
-    assert.deepEqual((await service.search(shrinking, settings)).map(release => release.seeders), [517, 40]);
+    assert.deepEqual((await service.search(media, settings)).map(release => release.seeders), [517, 40]);
   } finally { await service.close(); }
 });
 
-test('swarm health preserves explicit target resolution and fast versus quality compatibility preferences', async () => {
+test('swarm health does not override automatic playback tier or resolution', async () => {
   const releases = [
     ['Silo.S01E02.1080p.HEVC.WEB-DL.English', 1],
     ['Silo.S01E02.1080p.x264', 10000],
@@ -125,12 +126,12 @@ test('swarm health preserves explicit target resolution and fast versus quality 
     request: async () => new Response(`<rss>${releases.map(([title, seeders], index) => `<item><title>${title}</title><torznab:attr name="seeders" value="${seeders}"/><enclosure url="https://indexer.example/${index}"/></item>`).join('')}</rss>`)
   });
   try {
-    assert.deepEqual((await service.search(media, settings)).map(release => release.title), [releases[1][0], releases[0][0], releases[2][0]]);
-    assert.deepEqual((await service.search(media, { ...settings, playbackQuality: 'quality' })).map(release => release.title), [releases[0][0], releases[1][0], releases[2][0]]);
+    assert.deepEqual((await service.search(media, settings)).map(release => release.title),
+      [releases[3][0], releases[1][0], releases[2][0], releases[0][0]]);
   } finally { await service.close(); }
 });
 
-test('Best quality swarm ordering never replaces a better source with a more seeded WEBRip', async () => {
+test('swarm health does not replace a better source with a more seeded WEBRip', async () => {
   const releases = [
     ['Silo.S01E02.2160p.BluRay.HEVC', 2],
     ['Silo.S01E02.2160p.WEBRip.HEVC', 10000],
@@ -140,7 +141,7 @@ test('Best quality swarm ordering never replaces a better source with a more see
     request: async () => new Response(`<rss>${releases.map(([title, seeders], index) => `<item><title>${title}</title><torznab:attr name="seeders" value="${seeders}"/><enclosure url="https://indexer.example/${index}"/></item>`).join('')}</rss>`)
   });
   try {
-    const ranked = await service.search(media, { ...settings, playbackQuality: 'quality', targetResolution: '2160p' });
+    const ranked = await service.search(media, settings);
     assert.deepEqual(ranked.map(release => release.title), releases.map(([title]) => title));
   } finally { await service.close(); }
 });
@@ -211,10 +212,10 @@ test('a stalled metadata result does not consume the deadline for a later playab
     assert.equal(selected.title, 'Silo.S01E02.1080p.x264.Second');
   } finally { await service.close(); }
 });
-test('oversized healthy torrents remain reachable after under-cap swarms fail', async () => {
+test('above-band torrents remain reachable after preferred swarms fail', async () => {
   const releases = [
-    ...['a', 'b', 'c', 'd'].map((hash, index) => ({ hash, size: 200e6 + index, seeds: 1 })),
-    { hash: 'e', size: 2800e6, seeds: 69 }
+    ...['a', 'b', 'c', 'd'].map((hash, index) => ({ hash, size: 2e9 + index, seeds: 1 })),
+    { hash: 'e', size: 14e9, seeds: 69 }
   ];
   const attempted = [];
   const service = createTorrentStreaming({
@@ -233,7 +234,7 @@ test('oversized healthy torrents remain reachable after under-cap swarms fail', 
     parse: async () => ({ ...metadata([video('Silo.S01E02.x264.mkv')]), infoHash: 'e'.repeat(40), pieces: ['a'] })
   });
   try {
-    const selected = await service.select(media, { ...settings, targetResolution: 'auto' });
+    const selected = await service.select(media, settings);
     assert.equal(selected.infoHash, 'e'.repeat(40));
     assert.deepEqual(attempted, ['/a', '/b', '/c', '/d', '/e']);
   } finally { await service.close(); }

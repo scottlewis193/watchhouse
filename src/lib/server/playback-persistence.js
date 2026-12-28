@@ -4,11 +4,12 @@ import { join } from 'node:path';
 import { offlineMediaKey } from '../offline.js';
 
 const digest = value => createHash('sha256').update(value).digest('hex');
-// Quality scope 6 invalidates choices ranked with the old small-file preference.
+const usenetProvider = settings => [settings.usenetHost, Number(settings.usenetPort || 563), settings.usenetUser, settings.usenetPass];
+const audioFallback = settings => Number(settings.untaggedAudioTrack) || 2;
+// Invalidate selections made under the previous ranking without deleting records.
 export const playbackScope = settings => digest(JSON.stringify([
-  settings.playbackQuality === 'quality' ? 6 : 5, settings.usenetHost, Number(settings.usenetPort || 563), settings.usenetUser, settings.usenetPass,
-  settings.indexerUrl, settings.indexerKey, `${settings.manualReleaseSelection ? 'manual:' : ''}${settings.playbackQuality || 'balanced'}`, settings.targetResolution || 'auto', Number(settings.untaggedAudioTrack) || 2,
-  Boolean(settings.repairVideoTimeline), Boolean(settings.frameInterpolation), settings.torrentIndexerUrl, settings.torrentIndexerKey
+  7, ...usenetProvider(settings), settings.indexerUrl, settings.indexerKey, Boolean(settings.manualReleaseSelection),
+  audioFallback(settings), Boolean(settings.repairVideoTimeline), Boolean(settings.frameInterpolation), settings.torrentIndexerUrl, settings.torrentIndexerKey
 ]));
 export const playbackRetention = settings => Math.min(168, Math.max(1, Number(settings.cacheRetentionHours) || 24)) * 3600000;
 const sourceIds = new WeakMap();
@@ -24,7 +25,7 @@ export function playbackSourceKey(file, settings) {
 const scopedPlaybackSourceKey = (file, scope) => digest(JSON.stringify([scope, file.subject, file.segments.map(s => [s.id, s.decodedBytes])]));
 
 const archiveLayoutKey = (archives, settings) => `archive-layout:${digest(JSON.stringify([
-  1, playbackScope(settings), archives.map(file => [file.subject, file.segments.map(segment => [segment.id, segment.number, segment.bytes ?? null, segment.decodedBytes ?? null])])
+  2, ...usenetProvider(settings), archives.map(file => [file.subject, file.segments.map(segment => [segment.id, segment.number, segment.bytes ?? null, segment.decodedBytes ?? null])])
 ]))}`;
 function validArchiveLayout(layout) {
   if (!layout || typeof layout.name !== 'string' || !layout.name || !Number.isSafeInteger(layout.size) || layout.size <= 0
@@ -43,7 +44,7 @@ function validArchiveLayout(layout) {
 
 const archiveProbeVersion = 1;
 const archiveProbePrefix = (archives, settings) => `archive-probe:${archiveLayoutKey(archives, settings).slice('archive-layout:'.length)}:`;
-const archiveProbeKey = (archives, settings, layout) => `${archiveProbePrefix(archives, settings)}${digest(JSON.stringify([archiveProbeVersion, layout]))}`;
+const archiveProbeKey = (archives, settings, layout) => `${archiveProbePrefix(archives, settings)}${digest(JSON.stringify([archiveProbeVersion, audioFallback(settings), layout]))}`;
 function completeArchiveLayout(archives, layout) {
   if (!validArchiveLayout(layout) || !archives.length || layout.parts.length !== archives.length
     || layout.volumeOffsets.length !== archives.length + 1 || Buffer.byteLength(layout.name) > 4096

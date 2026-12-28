@@ -32,6 +32,8 @@
   let cacheClearing = $state(false), cacheMessage = $state(''), cacheError = $state('');
   let resumeStreamOffset = $state(0), resumeStarting = $state(false), streamRestarting = $state(false), resumePlayback = $state(false), playbackSettled = $state(false), playbackNeedsAction = $state(false), playbackRecovery = $state(null), streamAttempt = $state(0), bulkUpdating = $state(false), bulkError = $state('');
   let preparedSession = $state(null);
+  let autoplayMutedPlayer = $state.raw(null);
+  let automaticPlaybackAttempt;
   // Requested absolute start stays stable when a retained playlist reports its origin.
   let streamStart = $state(0);
   let playbackSessionUrl = null;
@@ -706,12 +708,39 @@
   function preparationTitle() { if (playback?.status === 'error') return 'Playback needs attention'; if (media.type === 'tv' && !currentMedia) return 'Choose an episode to begin'; return `Getting ${currentMedia?.episodeTitle || media.title || 'your title'} ready…`; }
   function formatAirDate(value) { if (!value) return ''; const [year, month, day] = value.split('-').map(Number); if (!year || !month || !day) return value; return new Intl.DateTimeFormat(undefined, { day: 'numeric', month: 'short', year: 'numeric' }).format(new Date(year, month - 1, day)); }
   async function attemptAutomaticPlayback() {
-    if (!player || !player.paused || seekPaused || playbackNeedsAction || playbackRecovery) return;
+    const video = player;
+    if (!video?.paused || playback?.status !== 'ready' || seekPaused || playbackNeedsAction || playbackRecovery) return;
     // Subsequent canplay events must not undo an intentional pause.
     if (playbackSettled && !continuePlaybackOnReady) return;
-    try { await player.play(); }
-    catch (error) {
-      if (error?.name === 'NotAllowedError') { startupReports.stage('autoplay-blocked'); playbackNeedsAction = true; settlePlaybackWarmup(); }
+    const jobId = playback?.id, sourceAttempt = streamAttempt;
+    if (automaticPlaybackAttempt?.video === video && automaticPlaybackAttempt.jobId === jobId && automaticPlaybackAttempt.sourceAttempt === sourceAttempt) return;
+    const attempt = automaticPlaybackAttempt = { video, jobId, sourceAttempt };
+    const current = () => automaticPlaybackAttempt === attempt && video === player && playback?.status === 'ready' && jobId === playback.id && sourceAttempt === streamAttempt;
+    try {
+      await video.play();
+    } catch (error) {
+      if (!current() || error?.name !== 'NotAllowedError') return;
+      startupReports.stage('autoplay-blocked');
+      if (!video.muted) {
+        // The browser rejected sound, not the Play request. Start with sound off
+        // and offer a direct gesture to enable it.
+        video.muted = true;
+        autoplayMutedPlayer = video;
+        try {
+          await video.play();
+          if (current()) startupReports.stage('autoplay-muted');
+          return;
+        } catch (mutedError) {
+          if (!current()) return;
+          video.muted = false;
+          autoplayMutedPlayer = null;
+          if (mutedError?.name !== 'NotAllowedError') return;
+        }
+      }
+      playbackNeedsAction = true;
+      settlePlaybackWarmup();
+    } finally {
+      if (automaticPlaybackAttempt === attempt) automaticPlaybackAttempt = null;
     }
   }
   async function playPreparedVideo() {
@@ -1105,8 +1134,12 @@
     } else player.currentTime = target;
   }
   function seekBy(seconds) { const timeline = controlTimeline(); if (timeline.duration) seekToPosition(timeline.position + seconds); }
-  function setVolume(event) { if (!player) return; const volume = Number(event.currentTarget.value); if (!Number.isFinite(volume)) return; player.volume = volume; player.muted = volume === 0; }
-  function toggleMute() { if (player) player.muted = !player.muted; }
+  function setVolume(event) { if (!player) return; const volume = Number(event.currentTarget.value); if (!Number.isFinite(volume)) return; player.volume = volume; player.muted = volume === 0; autoplayMutedPlayer = null; }
+  function toggleMute() {
+    if (!player) return;
+    player.muted = !player.muted;
+    if (!player.muted) autoplayMutedPlayer = null;
+  }
   async function loadCachedTracks() {
     const id = playback?.id; if (!id) return;
     try { const value = await api.get(`/api/play/${id}/tracks`, { signal: AbortSignal.timeout(10000) }); if (playback?.id === id) updatePlaybackTracks(value); } catch {}
@@ -1316,6 +1349,9 @@
             {/if}
             {#if connectionLost && playbackSettled}<div class="pointer-events-none absolute left-1/2 top-24 z-10 -translate-x-1/2 rounded-full bg-black/70 px-4 py-2 text-center text-xs text-white" role="status">Connection lost. Waiting to reconnect…</div>{/if}
             {#if buffering && downloaded(currentMedia).available}<button class="absolute right-3 top-16 z-20 rounded bg-black/70 px-3 py-2 text-sm text-white" onclick={useDownloadedCopy}>Use downloaded copy</button>{/if}
+            {#if playbackSettled && autoplayMutedPlayer === player && playerMuted && !playbackRecovery}
+              <button class="absolute left-3 top-16 z-20 rounded bg-black/80 px-3 py-2 text-sm font-semibold text-white focus-visible:outline-2 focus-visible:outline-white" onclick={toggleMute}>Enable sound</button>
+            {/if}
             {#if playbackUi.showSeekStatus}
               <div class="pointer-events-none absolute inset-0 z-10 grid place-items-center bg-black/30 text-white" role="status">
                 <div class="flex items-center gap-3 rounded-full border border-white/15 bg-black/70 px-5 py-3 text-sm shadow-2xl backdrop-blur-md"><span class="loading loading-spinner loading-sm"></span><span>Seeking to {formatPosition(resumeStreamOffset)}…{#if setupProgress}<small class="mt-1 block text-xs text-white/60">{setupProgress.completed}/{setupProgress.total} steps complete · {setupProgress.message}{#if setupProgress.detail}<span class="mt-0.5 block text-white/50">{setupProgress.detail}</span>{/if}</small>{/if}</span></div>
@@ -1327,7 +1363,7 @@
               </div>
             {:else if playbackNeedsAction}
               <div class="player-modal absolute inset-0 z-30 text-white">
-                <div class="player-modal-panel"><p class="player-eyebrow">Stream ready</p><h2>{currentMedia?.episodeTitle || media.title}</h2><p>The player is prepared and waiting for you.</p><div class="player-modal-actions"><button class="player-popup-button player-popup-button-primary" onclick={() => void playPreparedVideo()}><span aria-hidden="true">▶</span> Start watching</button></div></div>
+                <div class="player-modal-panel"><p class="player-eyebrow">Stream ready</p><h2>{currentMedia?.episodeTitle || media.title}</h2><p>Your browser blocked automatic playback.</p><div class="player-modal-actions"><button class="player-popup-button player-popup-button-primary" onclick={() => void playPreparedVideo()}><span aria-hidden="true">▶</span> Start watching</button></div></div>
               </div>
             {:else if !playbackUi.showControls}
               <div class="absolute inset-0" aria-hidden="true"></div>

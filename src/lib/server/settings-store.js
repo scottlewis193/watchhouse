@@ -1,6 +1,12 @@
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
 
+const retiredSettings = ['prepareSeries', 'playbackQuality', 'targetResolution'];
+const omittedSettings = [
+  ...retiredSettings, 'bundledTorrent', 'hasTorrentIndexer', 'hasTorrentIndexerKey',
+  'hasIndexerKey', 'hasUsenetPass', 'hasTmdbToken', 'watchmodeKey', 'omdbKey', 'downloadNextEpisode'
+];
+
 // Saved settings stay separate from runtime credentials, including on update/reset.
 export function createSettingsStore(path, { env = process.env } = {}) {
   let reportedError = '';
@@ -8,7 +14,7 @@ export function createSettingsStore(path, { env = process.env } = {}) {
   async function readSaved() {
     try {
       const saved = JSON.parse(await readFile(path, 'utf8'));
-      delete saved?.prepareSeries;
+      for (const key of retiredSettings) delete saved?.[key];
       return saved;
     } catch (error) { if (error.code === 'ENOENT') return {}; throw error; }
   }
@@ -62,7 +68,7 @@ export function createSettingsStore(path, { env = process.env } = {}) {
         }
       }
       if (!next.torrentIndexerUrl) delete next.torrentIndexerKey;
-      for (const key of ['bundledTorrent', 'hasTorrentIndexer', 'hasTorrentIndexerKey', 'hasIndexerKey', 'hasUsenetPass', 'hasTmdbToken', 'watchmodeKey', 'omdbKey', 'downloadNextEpisode', 'prepareSeries']) delete next[key];
+      for (const key of omittedSettings) delete next[key];
       return save(next);
     },
     async reset() { return save({}); }

@@ -54,14 +54,16 @@ test('stored archive metadata survives restart without packets, validation flags
   for (const forbidden of ['packets', 'timelineValidated', 'decodeValidated', settings.usenetPass]) assert.equal(contents.includes(forbidden), false);
 }));
 
-test('archive metadata identity includes ordered manifests, settings policy and every mapping field', () => fixture(async root => {
+test('archive metadata identity includes ordered manifests, provider, audio preference and every mapping field', () => fixture(async root => {
   const cache = createPlaybackPersistence(root, { now: () => 100 });
   await cache.setArchiveProbe(archives, settings, layout, metadata, media);
   for (const change of [
     { usenetHost: 'other' }, { usenetPort: 119 }, { usenetUser: 'other' }, { usenetPass: 'other' },
-    { indexerUrl: 'other' }, { indexerKey: 'other' }, { playbackQuality: 'quality' }, { targetResolution: '2160p' },
-    { untaggedAudioTrack: 1 }, { manualReleaseSelection: true }, { repairVideoTimeline: true }, { frameInterpolation: true }
+    { untaggedAudioTrack: 1 }
   ]) assert.equal(await cache.getArchiveProbe(archives, { ...settings, ...change }, layout), null);
+  assert.deepEqual(await cache.getArchiveProbe(archives, {
+    ...settings, indexerKey: 'other', manualReleaseSelection: true, repairVideoTimeline: true, frameInterpolation: true
+  }, layout), metadata);
   for (const changed of [
     [...archives].reverse(),
     [{ ...archives[0], subject: 'other.rar' }, archives[1]],
@@ -178,10 +180,12 @@ test('failed archive invalidation clears all matching layouts but no unrelated m
   const otherArchives = [{ ...archives[0], subject: 'other.part1.rar' }, archives[1]];
   const otherLayout = { ...layout, name: 'another.mkv' };
   const otherMedia = { type: 'movie', id: 456 };
-  const otherSettings = { ...settings, playbackQuality: 'quality' };
+  const otherSettings = { ...settings, usenetHost: 'other' };
   await cache.setArchiveLayout(archives, settings, layout, media);
   await cache.setArchiveProbe(archives, settings, layout, metadata, media);
   await cache.setArchiveProbe(archives, settings, otherLayout, metadata, media);
+  const otherAudio = { ...settings, untaggedAudioTrack: 1 };
+  await cache.setArchiveProbe(archives, otherAudio, layout, metadata, media);
   await cache.setArchiveProbe(otherArchives, settings, layout, metadata, otherMedia);
   await cache.setArchiveProbe(archives, otherSettings, layout, metadata, media);
   await cache.setProbe(archives[0], settings, { duration: 42 });
@@ -191,6 +195,7 @@ test('failed archive invalidation clears all matching layouts but no unrelated m
   assert.equal(await restarted.getArchiveLayout(archives, settings), null);
   assert.equal(await restarted.getArchiveProbe(archives, settings, layout), null);
   assert.equal(await restarted.getArchiveProbe(archives, settings, otherLayout), null);
+  assert.equal(await restarted.getArchiveProbe(archives, otherAudio, layout), null);
   assert.deepEqual(await restarted.getArchiveProbe(otherArchives, settings, layout), metadata);
   assert.deepEqual(await restarted.getArchiveProbe(archives, otherSettings, layout), metadata);
   assert.deepEqual(await restarted.getProbe(archives[0], settings), { duration: 42 });
@@ -200,7 +205,7 @@ test('failed archive invalidation clears all matching layouts but no unrelated m
 test('deleting media without a saved plan removes only its archive probes in every scope', () => fixture(async root => {
   const cache = createPlaybackPersistence(root), otherMedia = { type: 'movie', id: 456 };
   const otherArchives = [{ ...archives[0], subject: 'other.part1.rar' }, archives[1]];
-  const otherSettings = { ...settings, playbackQuality: 'quality' };
+  const otherSettings = { ...settings, usenetHost: 'other' };
   await cache.setArchiveProbe(archives, settings, layout, metadata, media);
   await cache.setArchiveProbe(archives, otherSettings, layout, metadata, media);
   await cache.setArchiveProbe(otherArchives, settings, layout, metadata, otherMedia);

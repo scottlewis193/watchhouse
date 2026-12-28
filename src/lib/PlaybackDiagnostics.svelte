@@ -30,7 +30,6 @@
   function percent(value) { return Number.isFinite(value) ? `${(value * 100).toFixed(1)}%` : '—'; }
   function size(value) { return value ? `${(value / 1024 ** 3).toFixed(1)} GB` : 'Size unknown'; }
   function position(value) { const seconds = Math.floor(value || 0); return `${Math.floor(seconds / 3600)}:${String(Math.floor(seconds / 60) % 60).padStart(2, '0')}:${String(seconds % 60).padStart(2, '0')}`; }
-  function quality(value) { return { quality: 'best quality', balanced: 'balanced', fast: 'fast start' }[value] || value; }
   const candidateStatuses = { queued: 'Waiting', checking: 'Checking', rejected: 'Rejected', deferred: 'Deferred', skipped: 'Skipped', selected: 'Selected', 'not-tried': 'Not tried' };
   const readyLabels = ['Nothing', 'Metadata', 'Current data', 'Future data', 'Enough data'];
   function mediaFetchLabel(value) {
@@ -52,12 +51,12 @@
     <section class="lg:col-span-2">
       <h3 class="font-semibold uppercase tracking-[0.12em] text-base-content/55">Release selection</h3>
       {#if selection}
-        <p class="mt-2 text-base-content/65">{selection.candidates.length} ranked {selection.source === 'search' ? 'eligible releases' : selection.source === 'manual' ? 'manual release' : 'saved source'} · target {selection.targetResolution} · {quality(selection.playbackQuality)} · checking from {position(selection.start)}</p>
-        {#if selection.source === 'search'}<p class="mt-1 text-base-content/55">Search results already exclude title mismatches, releases labelled with unsupported audio languages, HDR, and resolutions above the target. “Not tried” means another source was selected first.</p>{/if}
-        {#if selection.source === 'saved source'}<p class="mt-1 text-base-content/55">A saved source was reused, so no indexer search ran for this play request.</p>{/if}
+        <p class="mt-2 text-base-content/65">{selection.source === 'search' ? `${selection.candidates.length} eligible ${selection.candidates.length === 1 ? 'release' : 'releases'} ranked automatically` : selection.source === 'manual' ? 'Manually chosen release' : 'Saved release'} · Checking from {position(selection.start)}</p>
+        {#if selection.source === 'search'}<p class="mt-1 text-base-content/55">Search results exclude mismatched titles, releases labelled HDR, and releases labelled with unsupported audio languages. “Not tried” means another source was selected first.</p>{/if}
+        {#if selection.source === 'saved source'}<p class="mt-1 text-base-content/55">Watchhouse checks the saved release before searching for alternatives.</p>{/if}
         {#if currentCandidate}<p class="mt-2 font-medium text-primary">Checking #{currentCandidate.number}: {currentCandidate.title}</p>{/if}
         {#if selectedCandidate}<p class="mt-2 font-medium text-success">Selected #{selectedCandidate.number}: {selectedCandidate.title}</p>{/if}
-        {#if !selection.candidates.length}<p class="mt-3 text-base-content/55">No eligible release is available under these settings.</p>{/if}
+        {#if !selection.candidates.length}<p class="mt-3 text-base-content/55">No eligible releases found.</p>{/if}
         <ol class="release-selection-list mt-3 max-h-80 space-y-1 overflow-y-auto pr-1">
           {#each selection.candidates as candidate (candidate.number)}
             <li class="release-selection-row border border-base-300 px-3 py-2" data-status={candidate.status}>

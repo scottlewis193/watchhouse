@@ -207,8 +207,15 @@ test('maps and orders TMDB seasons and episodes', () => {
 test('formats and prioritizes the selected episode', () => {
   const media = { title: 'Show', season: 2, episode: 3 };
   assert.equal(episodeTag(media), 'S02E03');
-  const ranked = rankReleases([{ title: 'Show S02E04 1080p' }, { title: 'Show S02E03 720p' }], media);
-  assert.match(ranked[0].title, /S02E03/);
+  const releases = [
+    { title: 'Show S02E04 1080p H264' },
+    { title: 'Show S02E030 1080p H264' },
+    { title: 'Show S02E03 720p HEVC' },
+    { title: 'Show 2x03 720p H264' }
+  ];
+  assert.deepEqual(rankReleases(releases, media).slice(0, 2), [releases[3], releases[2]]);
+  const manual = rankReleases(releases, media, { manualReleaseSelection: true });
+  assert.deepEqual(new Set(manual.slice(0, 2)), new Set([releases[2], releases[3]]));
 });
 
 test('rejects another series with the same season and episode tag', () => {
@@ -822,54 +829,26 @@ test('prefers practical H.264 playback over expensive HEVC conversion', () => {
   assert.match(ranked[0].title, /H264/);
 });
 
-test('best-quality playback prefers 2160p despite the cost of HEVC conversion', () => {
-  const ranked = rankReleases([
-    { title: 'Film.2024.2160p.HEVC.BluRay' },
-    { title: 'Film.2024.1080p.H264.WEB-DL.mp4' }
-  ], { title: 'Film', year: '2024' }, { playbackQuality: 'quality' });
-  assert.match(ranked[0].title, /2160p/);
-});
-
-test('target resolution groups releases before playback preference and caps higher resolutions', () => {
-  const releases = [
-    { title: 'Film.2024.720p.H264' },
-    { title: 'Film.2024.1080p.H264.WEB-DL.mp4' },
-    { title: 'Film.2024.2160p.HEVC' },
-    { title: 'Film.2024.4K.H264' }
-  ];
+test('an explicit 1080p output label outranks UHD source provenance when comparing remux candidates', () => {
   const media = { title: 'Film', type: 'movie', year: '2024' };
-  assert.deepEqual(rankReleases(releases, media, { playbackQuality: 'fast', targetResolution: '2160p' }).map(item => item.title), [
-    'Film.2024.4K.H264', 'Film.2024.2160p.HEVC', 'Film.2024.1080p.H264.WEB-DL.mp4', 'Film.2024.720p.H264'
-  ]);
-  assert.deepEqual(rankReleases(releases, media, { targetResolution: '1080p' }).map(item => item.title), [
-    'Film.2024.1080p.H264.WEB-DL.mp4', 'Film.2024.720p.H264'
-  ]);
-  assert.deepEqual(rankReleases(releases, media, { targetResolution: '720p' }).map(item => item.title), ['Film.2024.720p.H264']);
+  const downscaled = { title: 'Film.2024.1080p.UHD.BluRay.x264' };
+  const uhd = { title: 'Film.2024.2160p.WEB-DL.H264' };
+  assert.deepEqual(rankReleases([downscaled, uhd], media), [uhd, downscaled]);
 });
 
-test('an explicit 1080p label outranks UHD source provenance in resolution selection', () => {
-  const media = { title: 'Harry Potter and the Prisoner of Azkaban', type: 'movie', year: '2004' };
-  const releases = [
-    { title: 'Harry.Potter.and.the.Prisoner.of.Azkaban.2004.1080p.UHD.BluRay.x264' },
-    { title: 'Harry.Potter.and.the.Prisoner.of.Azkaban.2004.2160p.BluRay.x265' }
-  ];
-  assert.deepEqual(rankReleases(releases, media, { targetResolution: '2160p', playbackQuality: 'quality' }), [releases[1], releases[0]]);
-  assert.deepEqual(rankReleases(releases, media, { targetResolution: '1080p' }), [releases[0]]);
-});
-
-test('best-quality playback does not let audio-label confidence override 2160p', () => {
+test('among comparable releases an audio label does not override higher resolution', () => {
   const ranked = rankReleases([
     { title: 'Film.2160p' },
     { title: 'Film.1080p.ENGLISH' }
-  ], { title: 'Film' }, { playbackQuality: 'quality' });
+  ], { title: 'Film' });
   assert.match(ranked[0].title, /2160p/);
 });
 
-test('best-quality TV playback does not let the series premiere year override 2160p', () => {
+test('among comparable episode releases the series premiere year does not override higher resolution', () => {
   const ranked = rankReleases([
     { title: 'Reacher.2022.S04E01.1080p.WEB-DL.HEVC.x265-RMTeam' },
     { title: 'Reacher.S04E01.City.of.Brotherly.Love.2160p.AMZN.WEB-DL.DDP5.1.H.265-NTb' }
-  ], { title: 'Reacher', type: 'tv', year: '2022', season: 4, episode: 1 }, { playbackQuality: 'quality' });
+  ], { title: 'Reacher', type: 'tv', year: '2022', season: 4, episode: 1 });
   assert.match(ranked[0].title, /2160p/);
 });
 
@@ -881,21 +860,16 @@ test('excludes releases requiring HDR tone mapping while retaining SDR 4K', () =
     { title: 'Show.S01E01.2160p.WEB-DL.HLG.H.265' },
     { title: 'Show.S01E01.2160p.WEB-DL.H.265' },
     { title: 'Show.S01E01.1080p.WEB-DL.H.264' }
-  ], { title: 'Show', type: 'tv', season: 1, episode: 1 }, { playbackQuality: 'quality' });
+  ], { title: 'Show', type: 'tv', season: 1, episode: 1 });
   assert.deepEqual(ranked.map(release => release.title), [
-    'Show.S01E01.2160p.WEB-DL.H.265',
-    'Show.S01E01.1080p.WEB-DL.H.264'
+    'Show.S01E01.1080p.WEB-DL.H.264',
+    'Show.S01E01.2160p.WEB-DL.H.265'
   ]);
 });
 
-test('can favour a quick-start release and explains release readiness', () => {
-  const ranked = rankReleases([
-    { title: 'Film.2024.2160p.HEVC.BluRay' },
-    { title: 'Film.2024.1080p.H264.WEB-DL.mp4' }
-  ], { title: 'Film', year: '2024' }, { playbackQuality: 'fast' });
-  assert.match(ranked[0].title, /H264/);
-  assert.deepEqual(releaseReadiness({ title: 'Film.2024.part01.rar' }), { kind: 'download', label: 'Download first' });
-  assert.deepEqual(releaseReadiness({ title: 'Film.2024.1080p.H264.mp4' }), { kind: 'direct', label: 'Likely direct' });
+test('explains estimated playback prep in the manual release picker', () => {
+  assert.deepEqual(releaseReadiness({ title: 'Film.2024.part01.rar' }), { kind: 'check', label: 'Archive — checking on start' });
+  assert.deepEqual(releaseReadiness({ title: 'Film.2024.1080p.H264.mkv' }), { kind: 'direct', label: 'Likely no video re-encode' });
   assert.deepEqual(releaseReadiness({ title: 'Film.2024.2160p.HDR.H264.mp4' }), { kind: 'convert', label: 'Live conversion' });
 });
 

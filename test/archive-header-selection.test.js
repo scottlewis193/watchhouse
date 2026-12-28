@@ -95,9 +95,13 @@ for (const code of ['ARCHIVE_ENCRYPTED', 'ARCHIVE_UNSUPPORTED']) {
   });
 }
 
-for (const manual of [false, true]) {
-  test(`actual NZB readiness respects ${manual ? 'manual release order' : 'equivalent automatic preferences'}`, async () => {
-    const choices = [release('Archive'), release('Direct')], opened = [], job = { media, events: [] };
+for (const [description, manual, labels, selected] of [
+  ['breaking exact automatic ranking ties', false, ['Archive', 'Direct'], 1],
+  ['preserving distinct automatic source preferences', false, ['BluRay.Archive', 'WEBRip.Direct'], 0],
+  ['preserving manual release order', true, ['Archive', 'Direct'], 0]
+]) {
+  test(`actual NZB readiness respects release order when ${description}`, async () => {
+    const choices = labels.map(release), opened = [], job = { media, events: [] };
     let checkedDirect;
     const directReady = new Promise(resolve => { checkedDirect = resolve; });
     await preparePlayback(job, { maxConnections: 4, manualReleaseSelection: manual }, {
@@ -110,8 +114,8 @@ for (const manual of [false, true]) {
       health: { has: async () => false, reject: async () => {} }, plans: createPlaybackPlanCache()
     });
     assert.equal(job.status, 'ready');
-    assert.equal(job.release, choices[manual ? 0 : 1].title);
-    assert.deepEqual(opened, manual ? [choices[0].title] : []);
+    assert.equal(job.release, choices[selected].title);
+    assert.deepEqual(opened, selected === 0 ? [choices[0].title] : []);
   });
 }
 

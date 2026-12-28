@@ -2,7 +2,7 @@
   import { onMount } from 'svelte';
   import { api } from '$lib/api';
 
-  let form = $state({ tmdbToken: '', indexerUrl: '', indexerKey: '', torrentIndexerUrl: '', torrentIndexerKey: '', usenetHost: '', usenetPort: '563', usenetUser: '', usenetPass: '', manualReleaseSelection: false, autoPlayNextEpisode: true, smartAutoplay: false, detailedPlaybackProgress: false, playbackDiagnostics: false, repairVideoTimeline: false, frameInterpolation: false, playbackQuality: 'balanced', targetResolution: 'auto', untaggedAudioTrack: '2', maxConnections: '4', cacheRetentionHours: '24' });
+  let form = $state({ tmdbToken: '', indexerUrl: '', indexerKey: '', torrentIndexerUrl: '', torrentIndexerKey: '', usenetHost: '', usenetPort: '563', usenetUser: '', usenetPass: '', manualReleaseSelection: false, autoPlayNextEpisode: true, smartAutoplay: false, detailedPlaybackProgress: false, playbackDiagnostics: false, repairVideoTimeline: false, frameInterpolation: false, untaggedAudioTrack: '2', maxConnections: '4', cacheRetentionHours: '24' });
   let loading = $state(true);
   let saving = $state(false);
   let notice = $state('');
@@ -32,7 +32,7 @@
   }
   async function save() { saving = true; try { applyConfig(await api.put('/api/settings', form)); form.indexerKey = ''; form.torrentIndexerKey = ''; form.usenetPass = ''; form.tmdbToken = ''; show('Settings saved. Credentials remain on this local server.'); } catch (e) { show(e.message, 'error'); } finally { saving = false; } }
   async function testConnection() { try { show('Testing Usenet connection…'); show((await api.post('/api/usenet/test', form)).message); } catch (e) { show(e.message, 'error'); } }
-  async function clear() { try { await api.delete('/api/settings'); form = { tmdbToken: '', indexerUrl: '', indexerKey: '', torrentIndexerUrl: '', torrentIndexerKey: '', usenetHost: '', usenetPort: '563', usenetUser: '', usenetPass: '', manualReleaseSelection: false, autoPlayNextEpisode: true, smartAutoplay: false, detailedPlaybackProgress: false, playbackDiagnostics: false, repairVideoTimeline: false, frameInterpolation: false, playbackQuality: 'balanced', targetResolution: 'auto', untaggedAudioTrack: '2', maxConnections: '4', cacheRetentionHours: '24' }; applyConfig(await api.get('/api/settings')); show('Settings cleared. Bundled indexers remain active when enabled.'); } catch (e) { show(e.message, 'error'); } }
+  async function clear() { try { await api.delete('/api/settings'); form = { tmdbToken: '', indexerUrl: '', indexerKey: '', torrentIndexerUrl: '', torrentIndexerKey: '', usenetHost: '', usenetPort: '563', usenetUser: '', usenetPass: '', manualReleaseSelection: false, autoPlayNextEpisode: true, smartAutoplay: false, detailedPlaybackProgress: false, playbackDiagnostics: false, repairVideoTimeline: false, frameInterpolation: false, untaggedAudioTrack: '2', maxConnections: '4', cacheRetentionHours: '24' }; applyConfig(await api.get('/api/settings')); show('Settings cleared. Bundled indexers remain active when enabled.'); } catch (e) { show(e.message, 'error'); } }
   function selectTheme(nextTheme) {
     theme = nextTheme;
     document.documentElement.dataset.theme = nextTheme;
@@ -88,7 +88,7 @@
       <section class="card border border-base-300 bg-base-100 shadow-sm">
         <div class="card-body gap-0 p-5 sm:p-7">
           <h2 class="card-title">NZB indexer</h2>
-          <p class="mt-2 text-sm leading-relaxed text-base-content/65">A Newznab-compatible indexer used to find Usenet releases. Optional when using local torrent streaming only. Playback quality and resolution preferences below apply to both sources.</p>
+          <p class="mt-2 text-sm leading-relaxed text-base-content/65">A Newznab-compatible indexer used to find Usenet releases. Optional when using local torrent streaming only.</p>
 
           <div class="mt-6 grid gap-5 md:grid-cols-2">
             <label class="grid gap-2">
@@ -101,27 +101,10 @@
             </label>
           </div>
 
-          <div class="mt-6 grid gap-5 border-t border-base-300 pt-6 md:grid-cols-2">
-            <label class="grid content-start gap-2">
-              <span class="text-sm font-medium">Playback preference</span>
-              <select class="select select-bordered w-full" bind:value={form.playbackQuality}><option value="fast">Start fastest</option><option value="balanced">Balanced</option><option value="quality">Best quality</option></select>
-              <span class="text-xs leading-relaxed text-base-content/55">Fastest favours browser-friendly files over large archives. Best quality favours resolution and source- and codec-aware bitrate, with higher-quality conversion when needed. It may use more bandwidth and CPU and take longer to start.</span>
-            </label>
-            <label class="grid content-start gap-2">
-              <span class="text-sm font-medium">Parallel connections</span>
-              <input class="input input-bordered w-full" bind:value={form.maxConnections} type="number" min="1" max="50" />
-              <span class="text-xs leading-relaxed text-base-content/55">Shared limit for all provider activity. One direct stream uses up to 24 connections; downloads use up to 12. Use no more than your provider allows.</span>
-            </label>
-            <label class="grid content-start gap-2">
-              <span class="text-sm font-medium">Target resolution</span>
-              <select class="select select-bordered w-full" bind:value={form.targetResolution}><option value="auto">Automatic</option><option value="2160p">2160p (4K)</option><option value="1080p">1080p</option><option value="720p">720p</option></select>
-              <span class="text-xs leading-relaxed text-base-content/55">Automatic playback skips known resolutions above this target. Within that limit, your playback preference determines ranking; lower resolutions remain available as fallbacks. Manual release choices remain available.</span>
-            </label>
-          </div>
-
-          <label class="mt-6 flex cursor-pointer items-start gap-3 border-t border-base-300 pt-6">
-            <input class="checkbox checkbox-sm mt-0.5 shrink-0" type="checkbox" bind:checked={form.manualReleaseSelection} />
-            <span><span class="block text-sm font-medium">Choose releases manually</span><span class="mt-1 block text-sm leading-relaxed text-base-content/65">Show ranked results before playback instead of selecting one automatically.</span></span>
+          <label class="mt-6 grid max-w-sm gap-2">
+            <span class="text-sm font-medium">Parallel connections</span>
+            <input class="input input-bordered w-full" bind:value={form.maxConnections} type="number" min="1" max="50" />
+            <span class="text-xs leading-relaxed text-base-content/55">Shared limit for all provider activity. One direct stream uses up to 24 connections; downloads use up to 12. Use no more than your provider allows.</span>
           </label>
         </div>
       </section>
@@ -159,7 +142,12 @@
       <section class="card border border-base-300 bg-base-100 shadow-sm">
         <div class="card-body gap-0 p-5 sm:p-7">
           <h2 class="card-title">Playback experience</h2>
-          <p class="mt-2 text-sm leading-relaxed text-base-content/65">Choose how playback continues and how much preparation detail Watchhouse shows.</p>
+          <p class="mt-2 text-sm leading-relaxed text-base-content/65">Watchhouse automatically ranks Usenet and torrent releases, favouring compatible video that can start sooner.</p>
+
+          <label class="mt-5 flex cursor-pointer items-start gap-3">
+            <input class="checkbox checkbox-sm mt-0.5 shrink-0" type="checkbox" bind:checked={form.manualReleaseSelection} />
+            <span><span class="block text-sm font-medium">Choose releases manually</span><span class="mt-1 block text-sm leading-relaxed text-base-content/65">Show ranked results and let you pick a release before playback.</span></span>
+          </label>
 
           <label class="mt-6 flex cursor-pointer items-start gap-3 border-y border-base-300 py-5">
             <input class="checkbox checkbox-sm mt-0.5 shrink-0" type="checkbox" bind:checked={form.autoPlayNextEpisode} />

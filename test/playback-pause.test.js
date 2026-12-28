@@ -16,6 +16,7 @@ function playerState() {
   const state = {
     player: { paused: false, play: async () => { state.plays++; } },
     plays: 0, interruptions: 0, playing: true, playbackSettled: true,
+    streamAttempt: 0, automaticPlaybackAttempt: null, autoplayMutedPlayer: null,
     playback: { mode: 'direct', status: 'ready' }, playbackNeedsAction: false, playbackRecovery: null, pendingBufferedRecovery: null, setupProgress: null,
     continuePlaybackOnReady: false, resumeStarting: false,
     interruptionTimer: null, startupStableTimer: null, controlHideTimer: null,
@@ -97,6 +98,27 @@ test('initial autoplay and recovery from a real playback stall still work', asyn
   assert.equal(state.plays, 1);
 });
 
+
+test('autoplay retries muted once and asks for a click only when the browser still blocks it', async () => {
+  for (const allowMuted of [true, false]) {
+    const { state } = playerState();
+    state.playbackSettled = false;
+    const video = state.player;
+    const attempts = [];
+    video.paused = true;
+    video.muted = false;
+    video.play = async () => {
+      attempts.push(video.muted);
+      if (!allowMuted || !video.muted) throw new DOMException('Autoplay denied', 'NotAllowedError');
+      video.paused = false;
+    };
+    await Promise.all([state.attemptAutomaticPlayback(), state.attemptAutomaticPlayback()]);
+    assert.deepEqual(attempts, [false, true]);
+    assert.equal(video.paused, !allowMuted);
+    assert.equal(video.muted, allowMuted);
+    assert.equal(state.playbackNeedsAction, !allowMuted);
+  }
+});
 
 test('server fallback leaves stale ready playback and follows download progress', async () => {
   const { state } = playerState();

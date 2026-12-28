@@ -8,13 +8,14 @@ import net from 'node:net';
 import tls from 'node:tls';
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
-import { englishAudioRelease, episodeTag, mapTmdbEpisodes, mapTmdbRuntime, mapTmdbSeasons, mapTmdbTitleDetails, mapTmdbTitles, playbackStrategy, rankReleases, releaseAudioConfidence, releaseDynamicRange, releaseQuality, releaseReadiness, releaseResolution, releaseScore, releaseSizeTier, titleVariants, unverifiedAnimeAudioRelease } from '../../../media.js';
+import { englishAudioRelease, episodeTag, mapTmdbEpisodes, mapTmdbRuntime, mapTmdbSeasons, mapTmdbTitleDetails, mapTmdbTitles, playbackStrategy, rankReleases, releaseDynamicRange, releasePlaybackTier, releasePreferenceKey, releaseQuality, releaseReadiness, releaseResolution, titleVariants, unverifiedAnimeAudioRelease } from '../../../media.js';
 import { offlineMediaKey } from '../offline.js';
 import { cancelDownloadJob, isDownloadCancelled, onDownloadCancel, throwIfDownloadCancelled } from './download-cancellation.js';
 import { articleSetIdentity, createReleaseHealthStore, releaseIdentity } from './release-health.js';
 import { createReleaseHints } from './release-hints.js';
 import { probePlaybackSource } from './source-probe.js';
 import { createMediaStateStore } from './media-state.js';
+import { nextContinueWatchingEpisodes } from './continue-watching.js';
 import { stopConversion } from './conversion-process.js';
 import { waitForDrain } from './stream-drain.js';
 import { validateOpeningVideoDecode } from './video-decode-validation.js';
@@ -110,7 +111,6 @@ async function takeRetainedHlsSession(job, settings, start, { audioTrack, exclud
       || job.rejectedReleases?.has(previous.releaseKey || previous.release)
       || previous.archiveSource?.failure || previous.manualRelease && previous.id !== job.id
       || job.release && (job.releaseKey || job.release) !== (previous.releaseKey || previous.release)
-      || !matchesTargetResolution(previous.release, settings, true)
       || audioTrack == null && entry.audioTrack != null
       || audioTrack != null && Number(audioTrack) !== entry.result.selectedAudioTrack
       || excludeSessionUrl === entry.result.sessionUrl) continue;
@@ -329,9 +329,9 @@ export function shouldClearPlaybackWarmth(update = {}) {
 const cacheSweep = setInterval(() => clearExpiredPlaybackCache().catch(() => {}), CACHE_SWEEP_MS);
 cacheSweep.unref();
 export function publicSettings(settings) {
-  const { indexerKey, torrentIndexerKey, usenetPass, tmdbToken, omdbKey, watchmodeKey, downloadNextEpisode, prepareSeries, ...safe } = settings;
+  const { indexerKey, torrentIndexerKey, usenetPass, tmdbToken, omdbKey, watchmodeKey, downloadNextEpisode, prepareSeries, playbackQuality, targetResolution, ...safe } = settings;
   if (settings.bundledTorrent?.active) safe.torrentIndexerUrl = '';
-  return { autoPlayNextEpisode: settings.autoPlayNextEpisode !== false, repairVideoTimeline: false, frameInterpolation: false, targetResolution: 'auto', ...safe, hasIndexerKey: Boolean(indexerKey), hasTorrentIndexer: Boolean(settings.torrentIndexerUrl), hasTorrentIndexerKey: Boolean(torrentIndexerKey) && !settings.bundledTorrent?.active, hasUsenetPass: Boolean(usenetPass), hasTmdbToken: Boolean(tmdbToken) };
+  return { autoPlayNextEpisode: settings.autoPlayNextEpisode !== false, repairVideoTimeline: false, frameInterpolation: false, ...safe, hasIndexerKey: Boolean(indexerKey), hasTorrentIndexer: Boolean(settings.torrentIndexerUrl), hasTorrentIndexerKey: Boolean(torrentIndexerKey) && !settings.bundledTorrent?.active, hasUsenetPass: Boolean(usenetPass), hasTmdbToken: Boolean(tmdbToken) };
 }
 export function connectionTestSettings(saved, entered = {}) {
   return { ...saved, ...Object.fromEntries(Object.entries(entered).filter(([, value]) => value !== '')) };
@@ -845,7 +845,7 @@ async function configurePlaybackAcceleration(job, strategy, toneMap = false, int
   }
   return acceleration;
 }
-export function ffmpegArgs(strategy, input, output, fragmented = false, start = 0, untaggedAudioTrack = 2, seekableInput = false, toneMap = false, acceleration = null, repairVideoFrameRate = null, frameInterpolation = false, playbackQuality = 'balanced') {
+export function ffmpegArgs(strategy, input, output, fragmented = false, start = 0, untaggedAudioTrack = 2, seekableInput = false, toneMap = false, acceleration = null, repairVideoFrameRate = null, frameInterpolation = false) {
   const fallbackIndex = Math.min(7, Math.max(0, (Number(untaggedAudioTrack) || 2) - 1));
   const englishMetadataMaps = [
     '0:a:m:language:eng:?', '0:a:m:language:en:?', '0:a:m:language:en-US:?', '0:a:m:language:en-GB:?',
@@ -875,23 +875,22 @@ export function ffmpegArgs(strategy, input, output, fragmented = false, start = 
   const filter = filters.join(',');
   const filterArgs = filter ? ['-vf', filter] : [];
   const colorArgs = toneMap ? ['-colorspace', 'bt709', '-color_primaries', 'bt709', '-color_trc', 'bt709'] : [];
-  const bestQuality = playbackQuality === 'quality';
   const videoCodecArgs = !transcodeVideo
     ? ['-c:v', 'copy']
     : vaapi
-      ? ['-c:v', 'h264_vaapi', '-rc_mode', 'CQP', '-qp', bestQuality ? '18' : '22']
+      ? ['-c:v', 'h264_vaapi', '-rc_mode', 'CQP', '-qp', '22']
       : nvenc
-        ? ['-c:v', 'h264_nvenc', '-preset', bestQuality ? 'p5' : 'p4', '-tune', 'hq', '-rc', 'vbr', '-cq', bestQuality ? '18' : '22', '-b:v', '0', '-pix_fmt', cudaFrames ? 'cuda' : 'yuv420p']
-        : ['-c:v', 'libx264', '-preset', bestQuality ? 'fast' : 'veryfast', '-crf', bestQuality ? '18' : '22', '-pix_fmt', 'yuv420p'];
+        ? ['-c:v', 'h264_nvenc', '-preset', 'p4', '-tune', 'hq', '-rc', 'vbr', '-cq', '22', '-b:v', '0', '-pix_fmt', cudaFrames ? 'cuda' : 'yuv420p']
+        : ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '22', '-pix_fmt', 'yuv420p'];
   return ['-y', '-loglevel', 'error', ...hardwareInputArgs, ...reconnect, ...(seekableInput ? seek : []), '-i', input, ...(!seekableInput ? seek : []), '-map', '0:v:0', ...audioMaps.flatMap(map => ['-map', map]), ...filterArgs, ...colorArgs, ...videoCodecArgs, '-c:a', 'aac', '-b:a', '192k', '-disposition:a', '0', '-disposition:a:0', 'default', '-movflags', fragmented ? 'frag_keyframe+empty_moov+default_base_moof' : '+faststart', ...(fragmented ? ['-f', 'mp4'] : []), output];
 }
 export function audioAwarePlaybackStrategy(suggested, streams = []) {
   return suggested === 'raw' && streams.filter(stream => stream.codec_type === 'audio').length > 1 ? 'remux' : suggested;
 }
-function describeVideoHandling(strategy, playbackQuality, forceTranscode = false) {
+function describeVideoHandling(strategy, forceTranscode = false) {
   return !forceTranscode && ['raw', 'remux'].includes(strategy)
     ? 'Video preserved · no video re-encode'
-    : `Video re-encoded to H.264 · ${playbackQuality === 'quality' ? 'Best quality' : 'standard conversion'}`;
+    : 'Video re-encoded to H.264 · standard conversion';
 }
 async function cachedPlaybackStrategy(path, release) {
   const suggested = playbackStrategy(path, release);
@@ -935,11 +934,11 @@ export async function optimizeCachedVideo(job, path, settings = {}) {
     jobEvent(job, 'acceleration', job.videoAcceleration);
   }
   if (repairVideoFrameRate) job.videoAcceleration = playbackAccelerationLabel(strategy, toneMap, null);
-  job.videoHandling = describeVideoHandling(strategy, settings.playbackQuality);
+  job.videoHandling = describeVideoHandling(strategy, toneMap);
   if (strategy === 'raw') return { path, mime: videoType(path), videoAcceleration: job.videoAcceleration, timelineValidated: true, decodeValidated: true };
   if (repairVideoFrameRate || job.offlineDownload) {
     const browserPath = `${path}.browser.mp4`;
-    await run('ffmpeg', ffmpegArgs(strategy, path, browserPath, false, 0, job.untaggedAudioTrack, false, toneMap, selectedAcceleration, repairVideoFrameRate, false, settings.playbackQuality), job.directory || ROOT, job);
+    await run('ffmpeg', ffmpegArgs(strategy, path, browserPath, false, 0, job.untaggedAudioTrack, false, toneMap, selectedAcceleration, repairVideoFrameRate), job.directory || ROOT, job);
     await validatePreparedEpisode(job, browserPath);
     await inspectPlaybackSource(browserPath, job.untaggedAudioTrack, { fullTimeline: true });
     return { path: browserPath, mime: 'video/mp4', strategy: 'raw', videoAcceleration: job.videoAcceleration, timelineValidated: true, decodeValidated: true, timelineRepaired: Boolean(repairVideoFrameRate) };
@@ -1547,8 +1546,8 @@ export async function startHlsConversion(job, settings, start, directory, onProg
       jobEvent(job, 'timeline-repair', 'A video timestamp gap was detected. Repeating frames to preserve audio timing.');
     }
     job.sourceDuration = metadata.duration;
-    job.videoHandling = describeVideoHandling(strategy, settings.playbackQuality);
-    const mapped = ffmpegArgs(strategy, input, 'pipe:1', true, start, settings.untaggedAudioTrack, !growing || forwardSeek, toneMap, acceleration, repairVideoFrameRate, interpolate, settings.playbackQuality);
+    job.videoHandling = describeVideoHandling(strategy, toneMap);
+    const mapped = ffmpegArgs(strategy, input, 'pipe:1', true, start, settings.untaggedAudioTrack, !growing || forwardSeek, toneMap, acceleration, repairVideoFrameRate, interpolate);
     if (interpolate) jobEvent(job, 'frame-interpolation', 'Generating motion-compensated intermediate frames at 60 FPS.');
     // Opening MKV headers contain the tracks and duration; tail seeks reconnect
     // a torrent swarm just to read its index, then reconnect again to come back.
@@ -1595,7 +1594,7 @@ export async function startHlsConversion(job, settings, start, directory, onProg
       job.videoAcceleration = `GPU · NVDEC decode + NVENC encode${toneMap ? ' + CPU HDR tone mapping' : ''}`;
       jobEvent(job, 'acceleration', job.videoAcceleration);
     }
-    if (job.progressiveArchive && matchesTargetResolution(job.release, settings, true)) {
+    if (job.progressiveArchive && !job.manualRelease && !settings.manualReleaseSelection) {
       const { archiveSource, archives, file, release, releaseKey, strategy } = job;
       archiveResumePlans.set(job.media, playbackScope(settings), { archiveSource, archives, file, release, releaseKey, strategy, progressiveArchive: true });
     }
@@ -1826,8 +1825,8 @@ async function streamConverted(req, res, job, settings, start = 0, strategyOverr
   const toneMap = playbackNeedsToneMapping(job);
   const acceleration = await configurePlaybackAcceleration(job, strategy, toneMap, Boolean(settings.frameInterpolation));
   const growing = job.progressiveArchive && !job.archiveSource?.complete && !job.archiveSource?.randomAccess;
-  job.videoHandling = describeVideoHandling(strategy, settings.playbackQuality);
-  const args = ffmpegArgs(strategy, rangeSource?.url || 'pipe:0', 'pipe:1', true, start, settings.untaggedAudioTrack, Boolean(rangeSource) && !growing, toneMap, acceleration, null, Boolean(settings.frameInterpolation), settings.playbackQuality);
+  job.videoHandling = describeVideoHandling(strategy, toneMap);
+  const args = ffmpegArgs(strategy, rangeSource?.url || 'pipe:0', 'pipe:1', true, start, settings.untaggedAudioTrack, Boolean(rangeSource) && !growing, toneMap, acceleration, null, Boolean(settings.frameInterpolation));
   if (growing || start === 0 && torrentMatroskaInput(job, rangeSource?.url || '')) args.splice(args.indexOf('-i'), 0, '-seekable', '0');
   const child = spawn('ffmpeg', args); let stderr = '';
   const exited = once(child, 'close'); void exited.catch(() => {});
@@ -1846,8 +1845,8 @@ async function streamConverted(req, res, job, settings, start = 0, strategyOverr
 async function streamCachedConversion(req, res, job, settings, start = 0) {
   const toneMap = playbackNeedsToneMapping(job);
   const acceleration = await configurePlaybackAcceleration(job, settings.frameInterpolation ? 'transcode' : job.strategy, toneMap, Boolean(settings.frameInterpolation));
-  job.videoHandling = describeVideoHandling(job.strategy, settings.playbackQuality, Boolean(settings.frameInterpolation));
-  const child = spawn('ffmpeg', ffmpegArgs(job.strategy, job.sourcePath || job.path, 'pipe:1', true, start, settings.untaggedAudioTrack, true, toneMap, acceleration, null, Boolean(settings.frameInterpolation), settings.playbackQuality)); let stderr = '';
+  job.videoHandling = describeVideoHandling(job.strategy, toneMap || Boolean(settings.frameInterpolation));
+  const child = spawn('ffmpeg', ffmpegArgs(job.strategy, job.sourcePath || job.path, 'pipe:1', true, start, settings.untaggedAudioTrack, true, toneMap, acceleration, null, Boolean(settings.frameInterpolation))); let stderr = '';
   const exited = once(child, 'close'); void exited.catch(() => {});
   let closed = false;
   child.stderr.on('data', chunk => stderr += chunk); res.writeHead(200, { 'content-type': 'video/mp4', 'cache-control': 'no-store' }); const output = writeStreamToResponse(child.stdout, res, { end: false }); void output.catch(() => {});
@@ -1974,7 +1973,8 @@ export async function findReleases(settings, media, includeYear = true, { reques
   const primaryTitles = titleVariants(media.title);
   const primary = await search(primaryTitles, mode);
   const unique = releases => [...new Map(releases.map(release => [release.nzbUrl || release.title, release])).values()];
-  const rank = (releases, selection = media) => rankReleases(unique(releases), selection, { playbackQuality: settings.playbackQuality, targetResolution: settings.manualReleaseSelection ? 'auto' : settings.targetResolution, manualReleaseSelection: settings.manualReleaseSelection, allowUnverifiedAnimeAudio });
+  const preferences = { manualReleaseSelection: settings.manualReleaseSelection, allowUnverifiedAnimeAudio };
+  const rank = (releases, selection = media) => rankReleases(unique(releases), selection, preferences);
   let candidates = primary;
   let ranked = rank(candidates);
   if (ranked.length <= 1 && media.type === 'movie') {
@@ -2011,6 +2011,16 @@ async function probeObfuscatedNzb(nzb, settings) {
     client.close(); return { direct: undefined, archives: [] };
   } catch (error) { client.close(); throw error; }
 }
+async function saveUsenetPlaybackPlan(job, settings, persistence, plan) {
+  const started = performance.now();
+  try {
+    await persistence.setPlan(job.media, settings, plan);
+    logPlaybackEvent(job, 'usenet-plan-saved', 'Saved source for future playback.', { elapsedMs: Math.round(performance.now() - started) });
+  } catch {
+    logPlaybackEvent(job, 'usenet-plan-save-failed', 'Could not save source for future playback.', { elapsedMs: Math.round(performance.now() - started) });
+  }
+}
+
 function jobEvent(job, activity, message, details = {}) {
   notifyPlayback(job);
   logPlaybackEvent(job, activity, message, details);
@@ -2018,9 +2028,8 @@ function jobEvent(job, activity, message, details = {}) {
   job.events.push({ at: Date.now(), activity, message, ...details });
   if (job.events.length > 80) job.events.splice(0, job.events.length - 80);
 }
-function startReleaseSelection(job, settings, releases, blocked) {
+function startReleaseSelection(job, releases, blocked) {
   job.releaseSelection = {
-    targetResolution: settings.targetResolution || 'auto', playbackQuality: settings.playbackQuality || 'balanced',
     start: Math.max(0, Number(job.selectionStart) || 0),
     source: job.manualRelease ? 'manual' : 'search',
     candidates: releases.slice(0, 80).map((release, index) => ({
@@ -2044,7 +2053,7 @@ function finishReleaseSelection(job, selectedIndex) {
   if (!candidates) return;
   for (let index = 0; index < candidates.length; index++) {
     if (index === selectedIndex) {
-      const videoHandling = job.videoHandling || (job.mode === 'cached' ? 'Playing prepared file · original conversion details unavailable' : describeVideoHandling(job.strategy, job.playbackQuality));
+      const videoHandling = job.videoHandling || (job.mode === 'cached' ? 'Playing prepared file · original conversion details unavailable' : describeVideoHandling(job.strategy));
       Object.assign(candidates[index], { status: 'selected', reason: 'Playback source selected.', videoHandling });
       job.quality = { ...candidates[index].quality, videoHandling };
     }
@@ -2065,8 +2074,8 @@ function stopReleaseSelection(job, reason) {
   }
   notifyPlayback(job);
 }
-function reusedReleaseSelection(job, settings, release, reason) {
-  startReleaseSelection(job, settings, [{ title: release }], ['']);
+function reusedReleaseSelection(job, release, reason) {
+  startReleaseSelection(job, [{ title: release }], ['']);
   job.releaseSelection.source = 'saved source';
   finishReleaseSelection(job, 0);
   job.releaseSelection.candidates[0].reason = reason;
@@ -2177,14 +2186,6 @@ async function savedPlanAvailable(plan, settings) {
   catch { return false; }
   finally { client.close(); }
 }
-// Retain validated fallbacks, but reuse lower quality only for a resume.
-// Fresh plays must still get a chance to meet the requested target.
-function matchesTargetResolution(release, settings, allowLower = false) {
-  const target = { '2160p': 2160, '1080p': 1080, '720p': 720 }[settings.targetResolution];
-  if (!target) return true;
-  const resolution = releaseResolution({ title: release });
-  return resolution === target || (allowLower && resolution > 0 && resolution < target);
-}
 export async function preparePlayback(job, settings, { search = findReleases, load = loadNzb, check = postedFileAvailable, archive = prepareArchive, cache = cacheDirect, progressive = archive === prepareArchive ? tryProgressiveArchive : null, health = releaseHealth, plans = playbackPlans, archivePlans = archiveResumePlans, persistence = plans === playbackPlans ? playbackPersistence : null, verify = savedPlanAvailable, connectAhead = search === findReleases && load === loadNzb && check === postedFileAvailable ? settings => nntpPool.warm(settings) : null, preflight = check === postedFileAvailable ? preflightLiveCandidate : null, torrentOnly = false, archiveCheck = search === findReleases && load === loadNzb && check === postedFileAvailable ? archiveArticlesAvailable : null, archiveHeader = search === findReleases && load === loadNzb && check === postedFileAvailable ? archiveHeaderReadiness : null, hints = search === findReleases && load === loadNzb && check === postedFileAvailable ? releaseHints : null } = {}) {
   let torrentAttempted = false;
   const prepareTorrent = async () => {
@@ -2193,7 +2194,6 @@ export async function preparePlayback(job, settings, { search = findReleases, lo
     return prepareTorrentPlayback(job, settings, persistence, preflight || preflightLiveCandidate);
   };
   job.frameInterpolation = Boolean(settings.frameInterpolation);
-  job.playbackQuality = settings.playbackQuality || 'balanced';
   const automaticForeground = !job.manualRelease && !settings.manualReleaseSelection && !job.offlineDownload;
   if (automaticForeground && job.selectionStart > 0) {
     const retained = await takeRetainedHlsSession(job, settings, job.selectionStart);
@@ -2204,10 +2204,8 @@ export async function preparePlayback(job, settings, { search = findReleases, lo
     }
   }
   const providerHints = hints?.forProvider(settings);
-  const equivalentPreference = release => {
-    const quality = settings.playbackQuality === 'quality' ? releaseQuality(release, job.media) : null;
-    return `${releaseAudioConfidence(release)}:${releaseSizeTier(release, job.media, settings)}:${releaseResolution(release)}:${releaseScore(release, job.media, settings)}:${playbackStrategy('candidate.mkv', release.title)}:${quality?.source || ''}:${quality?.bitrateTier || ''}`;
-  };
+  const preferences = { manualReleaseSelection: settings.manualReleaseSelection, allowUnverifiedAnimeAudio: true };
+  const equivalentPreference = release => releasePreferenceKey(release, job.media, preferences);
   const recoveringSource = Boolean(job.rejectedReleases?.size);
   let failedPlanRelease = null;
   let savedDownloadChoice = null;
@@ -2223,14 +2221,14 @@ export async function preparePlayback(job, settings, { search = findReleases, lo
     try {
       // Validate a first playable segment, including when reusing an archive.
       job.preparedSession = await preflight(job, settings, job.selectionStart || 0, { firstSegmentMs: 20000 });
-      if (!job.manualRelease && !settings.manualReleaseSelection
-        && job.archiveSource?.randomAccess && job.archiveSource.complete && !job.archiveSource.failure
-        && !job.archiveSource.closed && matchesTargetResolution(job.release, settings, true)) {
-        await persistence?.setPlan(job.media, settings, {
-          archives: job.archives, release: job.release, releaseKey: job.releaseKey, strategy: job.strategy
-        }).catch(() => {});
-      }
       setJob(job, 'ready', readyMessage, 100);
+      if (persistence && !job.manualRelease && !settings.manualReleaseSelection
+        && job.archiveSource?.randomAccess && job.archiveSource.complete && !job.archiveSource.failure
+        && !job.archiveSource.closed) {
+        void saveUsenetPlaybackPlan(job, settings, persistence, {
+          archives: job.archives, release: job.release, releaseKey: job.releaseKey, strategy: job.strategy
+        });
+      }
       return true;
     } catch (error) {
       if (isDownloadCancelled(job, error) || error.code === 'PLAYBACK_BUSY') throw error;
@@ -2273,11 +2271,13 @@ export async function preparePlayback(job, settings, { search = findReleases, lo
     settings.signal?.throwIfAborted();
     if (!job.manualRelease) {
       let plan = plans.get(job.media, playbackScope(settings));
-      if (plan && releaseDynamicRange(plan.release) !== 'sdr') plans.delete(job.media);
-      if (plan && (!matchesTargetResolution(plan.release, settings, job.selectionStart > 0) || releaseDynamicRange(plan.release) !== 'sdr')) plan = null;
+      if (plan && releaseDynamicRange(plan.release) !== 'sdr') {
+        plans.delete(job.media);
+        plan = null;
+      }
       if (!plan && persistence) {
         const saved = savedPlan;
-        if (saved?.file?.segments?.length && postedFileByteLayout(saved.file) && matchesTargetResolution(saved.release, settings, job.selectionStart > 0)
+        if (saved?.file?.segments?.length && postedFileByteLayout(saved.file)
           && releaseDynamicRange(saved.release) === 'sdr'
           && !job.rejectedReleases?.has(saved.releaseKey || saved.release) && !await health.has(settings, job.media, saved.releaseKey || saved.release)) {
           // A restored plan keeps its original validation, with a cheap live
@@ -2293,16 +2293,14 @@ export async function preparePlayback(job, settings, { search = findReleases, lo
         Object.assign(job, { ...plan, prefetchedSegments: new Map(plan.prefetchedSegments) });
         try {
           if (preflight && !job.offlineDownload && plan.strategy !== 'raw') {
-            job.preparedSession = await preflight(job, settings, job.selectionStart || 0, {
-              firstSegmentMs: settings.playbackQuality === 'quality' && plan.strategy === 'transcode' ? 15000 : 8000
-            });
+            job.preparedSession = await preflight(job, settings, job.selectionStart || 0);
           }
           if (job.offlineDownload) {
             await cache(job, settings);
             return;
           }
           Object.assign(job, { status: 'ready', message: plan.strategy === 'raw' ? 'Reusing the direct stream selected earlier.' : 'Reusing the browser-compatible stream selected earlier.', progress: 100, mode: 'direct' });
-          reusedReleaseSelection(job, settings, plan.release, 'Saved source passed its live playback check; search was skipped.');
+          reusedReleaseSelection(job, plan.release, 'Saved source passed its live playback check; search was skipped.');
           jobEvent(job, 'plan-cache-hit', job.message, { release: plan.release, strategy: plan.strategy, mode: 'direct' });
           return;
         } catch (error) {
@@ -2321,12 +2319,12 @@ export async function preparePlayback(job, settings, { search = findReleases, lo
     if (!job.manualRelease && !job.offlineDownload && !job.downloadReplacement && !job.progressiveArchiveDisabled) {
       const saved = archivePlans.get(job.media, playbackScope(settings));
       if (saved && releaseDynamicRange(saved.release) !== 'sdr') archivePlans.delete?.(job.media);
-      if (saved && matchesTargetResolution(saved.release, settings, job.selectionStart > 0) && releaseDynamicRange(saved.release) === 'sdr'
+      if (saved && releaseDynamicRange(saved.release) === 'sdr'
         && !job.rejectedReleases?.has(saved.releaseKey || saved.release)
         && !await health.has(settings, job.media, saved.releaseKey || saved.release)) {
         Object.assign(job, saved, { archiveResume: true, status: 'selecting', mode: 'direct', progress: 45, message: 'Reusing the archive video prepared earlier.' });
         if (await checkArchivePlayback()) {
-          reusedReleaseSelection(job, settings, saved.release, 'Previously prepared archive passed its live playback check; search was skipped.');
+          reusedReleaseSelection(job, saved.release, 'Previously prepared archive passed its live playback check; search was skipped.');
           jobEvent(job, 'archive-resume-hit', job.message, saved.archiveSource.randomAccess
             ? { randomAccess: true, totalBytes: saved.archiveSource.metadata.size }
             : { extractedBytes: saved.archiveSource.available, totalBytes: saved.archiveSource.metadata.size });
@@ -2336,14 +2334,14 @@ export async function preparePlayback(job, settings, { search = findReleases, lo
     }
     if (progressive && savedPlan?.archives?.length && !job.manualRelease && !settings.manualReleaseSelection
       && !job.offlineDownload && !job.downloadReplacement && !job.progressiveArchiveDisabled
-      && matchesTargetResolution(savedPlan.release, settings, job.selectionStart > 0) && releaseDynamicRange(savedPlan.release) === 'sdr'
+      && releaseDynamicRange(savedPlan.release) === 'sdr'
       && !job.rejectedReleases?.has(savedPlan.releaseKey || savedPlan.release)
       && !await health.has(settings, job.media, savedPlan.releaseKey || savedPlan.release)) {
       const releaseKey = savedPlan.releaseKey || savedPlan.release;
       Object.assign(job, { archives: savedPlan.archives, release: savedPlan.release, releaseKey });
       try {
         if (await progressive(job, settings, savedPlan.archives) && await checkArchivePlayback()) {
-          reusedReleaseSelection(job, settings, savedPlan.release, 'Saved archive passed fresh playback validation; search was skipped.');
+          reusedReleaseSelection(job, savedPlan.release, 'Saved archive passed fresh playback validation; search was skipped.');
           jobEvent(job, 'persistent-archive-plan-hit', 'Reopened the successful archive source saved on disk.');
           return;
         }
@@ -2368,12 +2366,11 @@ export async function preparePlayback(job, settings, { search = findReleases, lo
     releases = releases.filter(release => releaseDynamicRange(release) === 'sdr');
     if (automaticForeground && providerHints) releases = providerHints.order(releases, equivalentPreference);
     if (!releases.length) {
-      startReleaseSelection(job, settings, [], []);
+      startReleaseSelection(job, [], []);
       throw new Error('No compatible SDR release was found for this title.');
     }
     jobEvent(job, 'search', `Found ${releases.length} SDR candidate${releases.length === 1 ? '' : 's'}.`); const archiveChoices = [];
     let obfuscatedProbes = 0;
-    let extendedSlowStarts = 0;
     const missingArchiveProbes = new Map();
     const missingArchive = resolution => {
       const failures = (missingArchiveProbes.get(resolution) || 0) + 1;
@@ -2389,7 +2386,7 @@ export async function preparePlayback(job, settings, { search = findReleases, lo
         : 'Previously rejected source is on a temporary cooldown.'
       : releaseIdentity(release) === failedPlanRelease ? 'Saved source failed its live playback check.'
       : job.rejectedReleases?.has(releaseIdentity(release)) ? 'Already rejected during this playback attempt.' : '');
-    startReleaseSelection(job, settings, releases, blocked);
+    startReleaseSelection(job, releases, blocked);
     const candidateIndices = [];
     releases = releases.filter((_, index) => {
       if (blocked[index]) return false;
@@ -2397,7 +2394,7 @@ export async function preparePlayback(job, settings, { search = findReleases, lo
       return true;
     });
     // Keep three HTTP requests and two BODY checks active independently, with
-    // six-candidate lookahead restricted to the current preset size tier.
+    // six-candidate lookahead restricted to the current audio and playback tier.
     const descriptionLimit = concurrencyLimit(3);
     const checkLimit = concurrencyLimit(Number(settings.maxConnections) === 1 ? 1 : 2);
     // One lightweight archive sequence shares the provider pool with playback.
@@ -2499,7 +2496,7 @@ export async function preparePlayback(job, settings, { search = findReleases, lo
     // Exhaust the bounded search results before paying for a full archive download.
     let downloadChoice = savedDownloadChoice;
     for await (const description of prefetchReleaseDescriptions(releases, describe, 6,
-      release => `${englishAudioRelease(release) ? 'english' : 'unverified'}:${releaseSizeTier(release, job.media, settings)}`,
+      release => `${englishAudioRelease(release) ? 'english' : 'unverified'}:${releasePlaybackTier(release)}`,
       release => !job.manualRelease && !settings.manualReleaseSelection && (missingArchiveProbes.get(releaseResolution(release)) || 0) >= 4, {
         deferSlow: automaticForeground,
         readinessKey: equivalentPreference,
@@ -2558,11 +2555,9 @@ export async function preparePlayback(job, settings, { search = findReleases, lo
           }
           const liveCheck = preflight && (strategy !== 'raw' || needsEnglishTrack);
           if (liveCheck) {
-            const firstSegmentMs = settings.playbackQuality === 'quality' && strategy === 'transcode' && extendedSlowStarts < 2 ? 15000 : 8000;
-            try { job.preparedSession = await preflight(job, settings, job.selectionStart || 0, { firstSegmentMs }); }
+            try { job.preparedSession = await preflight(job, settings, job.selectionStart || 0); }
             catch (error) {
               if (isDownloadCancelled(job, error) || error.code === 'PLAYBACK_BUSY') throw error;
-              if (error.code === 'NO_PLAYABLE_SEGMENT' && firstSegmentMs > 8000) extendedSlowStarts++;
               if (error.code === 'INVALID_MEDIA_TIMELINE' || error.code === 'INVALID_MEDIA_DURATION') {
                 await health.reject(settings, job.media, releaseIdentity(release));
                 markReleaseSelection(job, candidateIndex, 'rejected', `Playback startup check failed: ${error.message}`);
@@ -2581,13 +2576,13 @@ export async function preparePlayback(job, settings, { search = findReleases, lo
             continue;
           }
           throwIfDownloadCancelled(job);
-          if (matchesTargetResolution(release.title, settings, true)) {
-            plans.set(job.media, { file: direct, release: release.title, releaseKey: releaseIdentity(release), strategy, videoAcceleration: job.videoAcceleration, prefetchedSegments: new Map([[0, firstSegment]]) }, playbackScope(settings));
-            if (persistence) await persistence.setPlan(job.media, settings, { file: direct, release: release.title, releaseKey: releaseIdentity(release), strategy }).catch(() => {});
-          }
           Object.assign(job, { status: 'ready', message: strategy === 'raw' ? 'Direct stream selected.' : strategy === 'remux' ? 'Live browser-compatible stream selected.' : 'Live converted stream selected.', progress: 100, mode: 'direct' });
           finishReleaseSelection(job, candidateIndex);
           jobEvent(job, 'ready', job.message, { release: release.title, strategy, mode: 'direct' });
+          if (!job.manualRelease && !settings.manualReleaseSelection) {
+            plans.set(job.media, { file: direct, release: release.title, releaseKey: releaseIdentity(release), strategy, videoAcceleration: job.videoAcceleration, prefetchedSegments: new Map([[0, firstSegment]]) }, playbackScope(settings));
+            if (persistence) void saveUsenetPlaybackPlan(job, settings, persistence, { file: direct, release: release.title, releaseKey: releaseIdentity(release), strategy });
+          }
           return;
         }
         if (archives.length && (!job.rejectedReleases?.size || job.downloadReplacement || progressive)) {
@@ -2843,7 +2838,7 @@ function publicJob(job) {
     title: media.title,
     ...(release ? { quality: {
       ...(job.quality || releaseQuality({ title: release }, media)),
-      videoHandling: job.videoHandling || job.quality?.videoHandling || (job.mode === 'cached' ? 'Playing prepared file · original conversion details unavailable' : describeVideoHandling(job.strategy, job.playbackQuality, Boolean(job.frameInterpolation)))
+      videoHandling: job.videoHandling || job.quality?.videoHandling || (job.mode === 'cached' ? 'Playing prepared file · original conversion details unavailable' : describeVideoHandling(job.strategy, Boolean(job.frameInterpolation)))
     } } : {}),
     hlsUrl: job.status === 'ready' && (['direct', 'cached-convert'].includes(job.mode) || job.frameInterpolation && job.mode === 'cached') ? `/api/play/${job.id}/hls` : null,
     streamUrl: job.status === 'ready' ? `/api/play/${job.id}/stream` : null,
@@ -2929,6 +2924,14 @@ export async function handleRequest(req, res) {
     }
     if (req.method === 'DELETE' && url.pathname === '/api/settings') { archiveResumePlans.clear(); nntpPool.clearIdle(); await settingsStore.reset(); return json(res, 204, {}); }
     if (req.method === 'GET' && url.pathname === '/api/state') return json(res, 200, await mediaState.read());
+    if (req.method === 'GET' && url.pathname === '/api/state/next-episodes') {
+      const [state, settings] = await Promise.all([mediaState.read(), readSettings()]);
+      const items = settings.tmdbToken ? await nextContinueWatchingEpisodes(state, {
+        episodes: (id, season) => catalogueEpisodes(settings, id, season),
+        seasons: id => catalogueSeasons(settings, id)
+      }) : [];
+      return json(res, 200, { items });
+    }
     if (req.method === 'PUT' && url.pathname === '/api/state/library') { const input = await body(req); return json(res, 200, await mediaState.setLibrary(input.media, input.inLibrary)); }
     if (req.method === 'PUT' && url.pathname === '/api/state/media') { const input = await body(req); return json(res, 200, await mediaState.enrichMediaMany(input.media)); }
     if (req.method === 'PUT' && url.pathname === '/api/state/progress/bulk') {

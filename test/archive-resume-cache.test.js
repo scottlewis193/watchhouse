@@ -27,29 +27,23 @@ test('archive resume reuses extraction without repeating release search', async 
   assert.equal(f.leases(), 0);
 });
 
-test('a resumed fallback archive skips search without changing fresh-play quality or exceeding the target', async () => {
-  for (const [targetResolution, start, reuse] of [['2160p', 30, true], ['2160p', 0, false], ['720p', 30, false]]) {
+test('a previously selected archive skips search for both fresh play and resume', async () => {
+  for (const start of [0, 30]) {
     const cache = createArchiveResumeCache(), f = fixture();
     const saved = { ...f.plan, release: 'Film.1080p' };
-    let searched = 0;
     try {
       cache.set(media, 'scope', saved);
       const job = { media, selectionStart: start, events: [] };
-      await preparePlayback(job, { usenetHost: 'fixture', targetResolution, playbackQuality: 'fast' }, {
+      await preparePlayback(job, { usenetHost: 'fixture' }, {
         archivePlans: { get: () => cache.get(media, 'scope') },
         plans: createPlaybackPlanCache(), health: { has: async () => false },
-        search: async () => { searched++; return [{ title: `Film.${targetResolution}` }]; },
-        load: async () => '<nzb><file subject="film.mp4"><segments><segment number="1">article</segment></segments></file></nzb>',
-        check: async () => Buffer.from('video'),
+        search: async () => assert.fail('Previously selected archive must not repeat search'),
         preflight: async (_candidate, _settings, offset) => ({ sessionUrl: '/prepared/archive', start: offset })
       });
       assert.equal(job.status, 'ready');
-      assert.equal(job.release, reuse ? saved.release : `Film.${targetResolution}`);
-      assert.equal(searched, reuse ? 0 : 1);
-      if (reuse) {
-        assert.equal(job.archiveSource, f.source);
-        assert.equal(job.preparedSession.start, 30);
-      }
+      assert.equal(job.release, saved.release);
+      assert.equal(job.archiveSource, f.source);
+      assert.equal(job.preparedSession.start, start);
     } finally { cache.clear(); }
   }
 });
@@ -59,7 +53,7 @@ test('an invalid resumed 2160p archive falls back to a playable 1080p release', 
   const archive = { ...f.plan, release: 'Film.2160p', releaseKey: 'Film.2160p' };
   let cleared = false;
   const job = { media, selectionStart: 6817, status: 'selecting', diagnosticsEnabled: true, events: [] };
-  await preparePlayback(job, { usenetHost: 'fixture', targetResolution: '2160p' }, {
+  await preparePlayback(job, { usenetHost: 'fixture' }, {
     archivePlans: { get: () => cleared ? null : archive, delete: () => { cleared = true; } },
     plans: createPlaybackPlanCache(),
     health: { has: async () => false, reject: async (_settings, _media, release) => { rejected.push(release); } },
@@ -67,7 +61,7 @@ test('an invalid resumed 2160p archive falls back to a playable 1080p release', 
     load: async () => '<nzb><file subject="film.mkv"><segments><segment number="1">article</segment></segments></file></nzb>',
     check: async () => Buffer.from('video'),
     preflight: async (candidate, _settings, start, options) => {
-      checked.push({ release: candidate.release, start, firstSegmentMs: options.firstSegmentMs });
+      checked.push({ release: candidate.release, start, firstSegmentMs: options?.firstSegmentMs });
       if (candidate.release === 'Film.2160p') throw Object.assign(new Error('invalid opening timestamps'), { code: 'INVALID_MEDIA_TIMELINE' });
       return { sessionUrl: '/prepared/1080p', start };
     }

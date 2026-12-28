@@ -29,7 +29,7 @@ test('successful archive manifests survive restart without retaining live source
   assert.equal(await restarted.getPlan({ ...media, season: 2 }, settings), null);
   for (const change of [
     { usenetHost: 'other' }, { usenetUser: 'other' }, { usenetPass: 'other' }, { usenetPort: 119 },
-    { indexerUrl: 'other' }, { indexerKey: 'other' }, { playbackQuality: 'quality' }, { targetResolution: '2160p' },
+    { indexerUrl: 'other' }, { indexerKey: 'other' },
     { untaggedAudioTrack: 1 }, { repairVideoTimeline: true }, { frameInterpolation: true }, { manualReleaseSelection: true }
   ]) assert.equal(await restarted.getPlan(media, { ...settings, ...change }), null);
 }));
@@ -117,7 +117,7 @@ test('archive plan bounds do not evict direct or torrent plans and expired recor
 }));
 
 test('deleting archive plans or media clears every saved policy without deleting other episodes', () => fixture(async root => {
-  const otherMedia = { ...media, episode: 3 }, otherSettings = { ...settings, playbackQuality: 'quality' };
+  const otherMedia = { ...media, episode: 3 }, otherSettings = { ...settings, untaggedAudioTrack: 1 };
   const cache = createPlaybackPersistence(root);
   await cache.setPlan(media, settings, plan);
   await cache.setPlan(media, otherSettings, plan);

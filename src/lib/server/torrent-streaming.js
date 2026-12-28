@@ -2,7 +2,7 @@ import { createServer } from 'node:http';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { isIP } from 'node:net';
-import { englishAudioRelease, episodeTag, playbackStrategy, rankReleases, releaseQuality, releaseResolution, releaseSizeTier, releaseTitleMatches, titleVariants } from '../../../media.js';
+import { episodeTag, playbackStrategy, rankReleases, releasePreferenceKey, releaseTitleMatches, titleVariants } from '../../../media.js';
 import { createConversionAdmission } from './conversion-admission.js';
 import { createSegmentCache } from './segment-cache.js';
 
@@ -83,27 +83,22 @@ function magnetInfoHash(url) {
   }
   return null;
 }
-function rankTorrentReleases(releases, media, settings) {
-  const ranked = rankReleases(releases, media, settings);
-  const fastest = settings.playbackQuality === 'fast' && (!settings.targetResolution || settings.targetResolution === 'auto');
-  const groups = new Map();
-  for (const [index, release] of ranked.entries()) {
-    // Indexer titles often omit the container. H264 can still remux in an MKV;
-    // actual metadata and playback validation remain authoritative.
-    const subject = /\.(?:mkv|mp4|m4v|mov|webm)(?:"|\s|$)/i.test(release.title) ? release.title : 'candidate.mkv';
-    const quality = settings.playbackQuality === 'quality' ? releaseQuality(release, media) : null;
-    const key = `${releaseSizeTier(release, media, settings)}:${fastest ? 'auto' : releaseResolution(release)}:${playbackStrategy(subject, release.title)}:${settings.allowUnverifiedAnimeAudio ? englishAudioRelease(release) : true}:${quality?.source || ''}:${quality?.bitrateTier || ''}`;
-    if (!groups.has(key)) groups.set(key, []);
-    groups.get(key).push(index);
-  }
-  // Preserve explicit quality/compatibility tiers. Availability comes before
-  // transfer size: tiny, poorly seeded swarms must not hide healthy releases
-  // behind repeated metadata timeouts. The live playback gate remains decisive.
-  for (const indices of groups.values()) {
-    const candidates = indices.map(index => ranked[index]).sort((a, b) =>
-      (b.seeders || 0) - (a.seeders || 0)
-      || (fastest ? (a.size > 0 ? a.size : Infinity) - (b.size > 0 ? b.size : Infinity) : 0));
-    indices.forEach((slot, index) => { ranked[slot] = candidates[index]; });
+function rankTorrentReleases(releases, media, { manualReleaseSelection, allowUnverifiedAnimeAudio }) {
+  const preferences = { manualReleaseSelection, allowUnverifiedAnimeAudio };
+  const ranked = rankReleases(releases, media, preferences);
+  // A healthier swarm breaks exact ranking ties; it cannot replace a release
+  // that the common playback policy prefers.
+  if (ranked.length < 2) return ranked;
+  let start = 0, preference = releasePreferenceKey(ranked[0], media, preferences);
+  for (let end = 1; end <= ranked.length; end++) {
+    const next = end < ranked.length ? releasePreferenceKey(ranked[end], media, preferences) : null;
+    if (next === preference) continue;
+    if (end > start + 1) {
+      const group = ranked.slice(start, end).sort((a, b) => (b.seeders || 0) - (a.seeders || 0));
+      for (let index = 0; index < group.length; index++) ranked[start + index] = group[index];
+    }
+    start = end;
+    preference = next;
   }
   return ranked;
 }

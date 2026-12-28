@@ -269,7 +269,7 @@ test('diagnostics retain every ranked candidate and its live selection outcome',
   let enteredCheck, completeCheck;
   const checking = new Promise(resolve => { enteredCheck = resolve; });
   const finish = new Promise(resolve => { completeCheck = resolve; });
-  const preparation = preparePlayback(playback, { targetResolution: '2160p', playbackQuality: 'quality' }, {
+  const preparation = preparePlayback(playback, {}, {
     search: async () => releases,
     load: async () => nzb('mkv'), check: async () => Buffer.from('video'),
     preflight: async candidate => {
@@ -287,20 +287,21 @@ test('diagnostics retain every ranked candidate and its live selection outcome',
   completeCheck();
   await preparation;
   assert.deepEqual(playback.releaseSelection.candidates.map(candidate => candidate.status), ['deferred', 'selected', 'skipped', 'not-tried']);
-  assert.equal(playback.releaseSelection.targetResolution, '2160p');
-  assert.equal(playback.releaseSelection.playbackQuality, 'quality');
+  assert.equal(playback.releaseSelection.source, 'search');
+  assert.equal(Object.hasOwn(playback.releaseSelection, 'targetResolution'), false);
+  assert.equal(Object.hasOwn(playback.releaseSelection, 'playbackQuality'), false);
   assert.equal(playback.releaseSelection.start, 6826);
   const selected = playback.releaseSelection.candidates[1];
   assert.ok(selected.quality.bitrateMbps > 11 && selected.quality.bitrateMbps < 12);
   assert.match(selected.quality.summary, /1080p/);
-  assert.match(selected.videoHandling, /H.264.*Best quality/);
+  assert.match(selected.videoHandling, /H.264.*standard conversion/);
   assert.equal(playback.quality.summary, selected.quality.summary);
 });
 
 test('explicit resume checks a newly selected direct release at the requested position', async () => {
   const playback = { ...job(), selectionStart: 6826 };
   const checked = [];
-  await preparePlayback(playback, { targetResolution: '1080p' }, {
+  await preparePlayback(playback, {}, {
     search: async () => [{ title: 'Film.1080p.SDR' }],
     load: async () => nzb('mkv'), check: async () => Buffer.from('video'),
     preflight: async (candidate, _settings, start) => {
@@ -317,7 +318,7 @@ test('explicit resume checks a newly selected direct release at the requested po
 test('explicit resume rechecks a saved direct plan at the requested position without searching', async () => {
   const playback = { ...job(), selectionStart: 6826 };
   let checked = 0;
-  await preparePlayback(playback, { targetResolution: '1080p' }, {
+  await preparePlayback(playback, {}, {
     plans: { get: () => ({ release: 'Film.1080p.SDR', strategy: 'transcode', file: { subject: 'film.mkv' }, prefetchedSegments: new Map() }) },
     preflight: async (_candidate, _settings, start) => { checked++; assert.equal(start, 6826); return { sessionUrl: '/prepared/saved' }; },
     health: { has: async () => false }, search: async () => { throw new Error('Unexpected search'); }
@@ -329,7 +330,7 @@ test('explicit resume rechecks a saved direct plan at the requested position wit
 
 test('explicit resume validates the preferred streamable archive without a full download', async () => {
   const playback = { ...job(), selectionStart: 120 }, checked = [];
-  await preparePlayback(playback, { usenetHost: 'fixture', playbackQuality: 'quality' }, {
+  await preparePlayback(playback, { usenetHost: 'fixture' }, {
     search: async () => [{ title: 'Film.2160p.Archive' }, { title: 'Film.1080p.Direct' }],
     load: async release => nzb(release.title.includes('Archive') ? 'rar' : 'mkv'),
     check: async () => Buffer.from('video'),
@@ -437,10 +438,9 @@ test('temporary or invalid-body failures do not poison another upload with the s
 
 test('falls back from an unplayable 2160p release to 1080p before trying 720p', async () => {
   const playback = job(), checked = [];
-  const settings = { targetResolution: '2160p' };
   const candidates = ['720p', '1080p', '2160p'].map(resolution => ({ title: `Slow.Horses.S01E02.${resolution}.mkv` }));
-  await preparePlayback(playback, settings, {
-    search: async () => rankReleases(candidates, media, settings),
+  await preparePlayback(playback, {}, {
+    search: async () => rankReleases(candidates, media),
     load: async release => nzb('mkv').replace('episode.mkv', `${release.title}.mkv`),
     check: async () => Buffer.from('video'),
     preflight: async candidate => {
@@ -455,39 +455,39 @@ test('falls back from an unplayable 2160p release to 1080p before trying 720p', 
   assert.equal(playback.status, 'ready');
 });
 
-test('size tiers defer NZB and provider work until earlier tiers fail, retaining oversized playback fallback', async () => {
-  const settings = { playbackQuality: 'fast', targetResolution: '2160p' };
-  const candidates = [
-    { title: 'Slow.Horses.S01E02.2160p.H264.Large.mkv', size: 8 * 1024 ** 3 },
-    { title: 'Slow.Horses.S01E02.2160p.H264.Unknown.mkv', size: 0 },
-    { title: 'Slow.Horses.S01E02.1080p.H264.Small.mkv', size: 1024 ** 3 }
+test('playback tiers defer NZB and provider work until earlier tiers fail, retaining full-download fallback', async () => {
+  const order = [
+    { title: 'Slow.Horses.S01E02.1080p.H264.mkv' },
+    { title: 'Slow.Horses.S01E02.2160p.HEVC.mkv' },
+    { title: 'Slow.Horses.S01E02.2160p.H264.zip.001' }
   ];
-  const order = [candidates[2], candidates[1], candidates[0]];
   for (let chosen = 0; chosen < order.length; chosen++) {
-    const playback = job(), loaded = [], checked = [];
-    await preparePlayback(playback, settings, {
-      search: async () => rankReleases(candidates, media, settings),
+    const playback = job(), loaded = [], checked = [], downloaded = [];
+    await preparePlayback(playback, {}, {
+      search: async () => rankReleases([order[2], order[1], order[0]], media),
       load: async release => {
         loaded.push(release.title);
         return nzb('mkv').replace('episode.mkv', release.title);
       },
       check: async file => { checked.push(file.subject); return Buffer.from('video'); },
       preflight: async candidate => {
-        if (candidate.release !== order[chosen].title) throw Object.assign(new Error('no playable segment'), { code: 'NO_PLAYABLE_SEGMENT' });
+        if (candidate.release !== order[chosen].title) throw Object.assign(new Error('invalid opening timestamps'), { code: 'INVALID_MEDIA_TIMELINE' });
         return { sessionUrl: '/prepared/video' };
       },
-      health: { has: async () => false }, plans: createPlaybackPlanCache()
+      archive: async candidate => { downloaded.push(candidate.release); candidate.status = 'ready'; },
+      health: { has: async () => false, reject: async () => {} }, plans: createPlaybackPlanCache()
     });
-    assert.equal(playback.status, 'ready');
+    assert.equal(playback.status, 'ready', playback.message);
     assert.equal(playback.release, order[chosen].title);
     assert.deepEqual(loaded, order.slice(0, chosen + 1).map(release => release.title));
-    assert.deepEqual(checked, loaded);
+    assert.deepEqual(checked, loaded.slice(0, 2));
+    assert.deepEqual(downloaded, chosen === 2 ? [order[2].title] : []);
   }
 });
 
 test('skips HDR tone-mapping releases and selects an SDR fallback', async () => {
   const playback = job(), loaded = [];
-  await preparePlayback(playback, { targetResolution: '2160p' }, {
+  await preparePlayback(playback, {}, {
     search: async () => [{ title: 'Film.2160p.HDR10' }, { title: 'Film.1080p.SDR' }],
     load: async release => { loaded.push(release.title); return nzb('mkv'); },
     check: async () => Buffer.from('video'),
@@ -503,7 +503,7 @@ test('ignores a previously saved HDR source when finding an SDR release', async 
   const playback = job(), deleted = [];
   const hdrPlan = { release: 'Film.2160p.HDR10', file: { subject: 'hdr.mkv', segments: [{ id: 'article' }] },
     strategy: 'transcode', prefetchedSegments: new Map() };
-  await preparePlayback(playback, { targetResolution: '2160p', usenetHost: 'fixture' }, {
+  await preparePlayback(playback, { usenetHost: 'fixture' }, {
     plans: { get: () => hdrPlan, delete: () => deleted.push('plan') },
     archivePlans: { get: () => ({ ...hdrPlan, archiveSource: { metadata: { size: 100 } }, progressiveArchive: true }), delete: () => deleted.push('archive') },
     search: async () => [{ title: 'Film.1080p.SDR' }], load: async () => nzb('mkv'),
@@ -516,7 +516,7 @@ test('ignores a previously saved HDR source when finding an SDR release', async 
 
 test('a stalled 2160p archive falls back without permanently rejecting the source', async () => {
   const playback = job(), checked = [], rejected = [];
-  await preparePlayback(playback, { usenetHost: 'fixture', targetResolution: '2160p' }, {
+  await preparePlayback(playback, { usenetHost: 'fixture' }, {
     search: async () => [{ title: 'Film.2160p' }, { title: 'Film.1080p' }],
     load: async release => nzb(release.title.includes('2160p') ? 'rar' : 'mkv'),
     check: async () => Buffer.from('video'),
@@ -545,12 +545,12 @@ test('a stalled 2160p archive falls back without permanently rejecting the sourc
 
 test('repeated missing archives defer their resolution without dropping healthy archive fallbacks', async () => {
   const missing = Array.from({ length: 12 }, (_, index) => ({ title: `Film.1080p.MissingArchive${index}`, size: 1024 ** 3 }));
-  for (const [lowerPlayable, oversizedLower] of [[true, false], [false, false], [true, true]]) {
-    const lower = { title: 'Film.720p.Direct', size: (oversizedLower ? 8 : 1) * 1024 ** 3 };
+  for (const lowerPlayable of [true, false]) {
+    const lower = { title: 'Film.720p.Direct', size: 1024 ** 3 };
     const healthy = { title: 'Film.1080p.HealthyArchive', size: 1024 ** 3 };
     const playback = { ...job(), diagnosticsEnabled: true }, loaded = [], probed = [];
     await preparePlayback(playback, { usenetHost: 'fixture' }, {
-      search: async () => oversizedLower ? [...missing, healthy, lower] : [...missing, lower, healthy],
+      search: async () => [...missing, lower, healthy],
       load: async release => { loaded.push(release.title); return nzb(release === lower ? 'mkv' : 'rar'); },
       check: async () => Buffer.from('video'),
       progressive: async candidate => {
@@ -572,16 +572,15 @@ test('repeated missing archives defer their resolution without dropping healthy 
       health: { has: async () => false, reject: async () => {} }, plans: createPlaybackPlanCache()
     });
     assert.equal(playback.status, 'ready');
-    const choseLower = lowerPlayable && !oversizedLower;
-    assert.equal(playback.release, choseLower ? lower.title : healthy.title);
-    if (choseLower) assert.ok(!loaded.includes(healthy.title), 'deferred NZBs must not compete with a viable lower resolution');
+    assert.equal(playback.release, lowerPlayable ? lower.title : healthy.title);
+    if (lowerPlayable) assert.ok(!loaded.includes(healthy.title), 'deferred NZBs must not compete with a viable lower resolution');
     else assert.ok(probed.includes(healthy.title), 'four missing uploads must not permanently exclude a healthy archive');
   }
 });
 
-test('checks a targeted 2160p opening before selecting it', async () => {
+test('checks a preferred 2160p opening before selecting it', async () => {
   const playback = { ...job(), media: { ...media, durationHint: 60 } }, checked = [];
-  await preparePlayback(playback, { targetResolution: '2160p' }, {
+  await preparePlayback(playback, {}, {
     search: async () => [{ title: 'Slow.Horses.S01E02.2160p' }, { title: 'Slow.Horses.S01E02.1080p' }],
     load: async release => nzb('mkv').replace('episode.mkv', `${release.title}.mkv`),
     check: async file => { file.segments[0].decodedBytes = 12_000_000; return Buffer.from('video'); },
@@ -596,7 +595,7 @@ test('checks a targeted 2160p opening before selecting it', async () => {
 test('checks each 2160p opening before falling back when none starts playback', async () => {
   const playback = { ...job(), media: { ...media, durationHint: 60 } }, checked = [];
   const releases = ['2160p.A', '2160p.B', '2160p.C', '1080p'].map(label => ({ title: `Slow.Horses.S01E02.${label}` }));
-  await preparePlayback(playback, { targetResolution: '2160p' }, {
+  await preparePlayback(playback, {}, {
     search: async () => releases,
     load: async release => nzb('mkv').replace('episode.mkv', `${release.title}.mkv`),
     check: async file => { file.segments[0].decodedBytes = file.subject.includes('2160p') ? 12_000_000 : 3_000_000; return Buffer.from('video'); },
@@ -628,10 +627,10 @@ test('large releases start live without a provider speed gate or downloaded fall
   assert.equal(playback.preparedSession.sessionUrl, '/prepared/large');
 });
 
-test('best quality validates the opening before exposing a prepared session', async () => {
+test('automatic playback validates the opening before exposing a prepared session', async () => {
   const playback = { ...job(), media: { ...media, durationHint: 60 } };
   let checked = 0;
-  await preparePlayback(playback, { playbackQuality: 'quality' }, {
+  await preparePlayback(playback, {}, {
     search: async () => [{ title: 'Marginal 4K' }], load: async () => nzb('mkv'),
     check: async file => { file.segments[0].decodedBytes = 12_000_000; return Buffer.from('video'); },
     preflight: async () => { checked++; return { start: 0, sessionUrl: '/checked' }; },
@@ -640,23 +639,6 @@ test('best quality validates the opening before exposing a prepared session', as
   assert.equal(checked, 1);
   assert.equal(playback.status, 'ready');
   assert.equal(playback.preparedSession.sessionUrl, '/checked');
-});
-
-test('best quality gives only the first two stalled transcodes longer to produce a segment', async () => {
-  const playback = job(), budgets = [];
-  await preparePlayback(playback, { playbackQuality: 'quality' }, {
-    search: async () => ['First 4K', 'Second 4K', 'Third 4K'].map(title => ({ title })),
-    load: async release => nzb('mkv').replace('episode.mkv', `${release.title}.mkv`),
-    check: async () => Buffer.from('video'),
-    preflight: async (_candidate, _settings, _start, options) => {
-      budgets.push(options.firstSegmentMs);
-      if (budgets.length < 3) throw Object.assign(new Error('no first segment'), { code: 'NO_PLAYABLE_SEGMENT' });
-      return { start: 0, sessionUrl: '/checked' };
-    },
-    health: { has: async () => false }, plans: createPlaybackPlanCache()
-  });
-  assert.deepEqual(budgets, [15000, 15000, 8000]);
-  assert.equal(playback.release, 'Third 4K');
 });
 
 test('missing articles are remembered across playback attempts, transient failures are retried', async () => {
@@ -750,29 +732,28 @@ test('restored plans avoid searching only after a live availability check and fa
   }
 });
 
-test('a saved lower-resolution fallback does not override a 2160p target on the next play', async () => {
+test('fresh playback reuses a validated persisted selection without another search', async () => {
   const saved = { file: { subject: 'episode.mp4', segments: [{ id: 'saved', decodedBytes: 4 }] }, release: 'Slow.Horses.S01E02.1080p', strategy: 'raw' };
   const playback = job();
   let searched = 0, verified = 0;
-  await preparePlayback(playback, { targetResolution: '2160p' }, {
+  await preparePlayback(playback, {}, {
     persistence: { getPlan: async () => structuredClone(saved), setPlan: async () => {} },
     verify: async () => { verified++; return true; },
     search: async () => { searched++; return [{ title: 'Slow.Horses.S01E02.2160p' }]; },
     load: async () => nzb('mp4'), check: async () => Buffer.from('video'),
     health: { has: async () => false }, plans: createPlaybackPlanCache()
   });
-  assert.equal(verified, 0);
-  assert.equal(searched, 1);
-  assert.equal(playback.release, 'Slow.Horses.S01E02.2160p');
+  assert.equal(verified, 1);
+  assert.equal(searched, 0);
+  assert.equal(playback.release, saved.release);
 });
 
-test('a selected lower-resolution direct source is retained for resume under the same preset', async () => {
-  const settings = { targetResolution: '2160p', playbackQuality: 'fast' };
+test('a selected direct source is retained for resume', async () => {
   const plans = createPlaybackPlanCache(), starts = [];
   let searches = 0;
   for (const start of [0, 30]) {
     const playback = { ...job(), selectionStart: start };
-    await preparePlayback(playback, settings, {
+    await preparePlayback(playback, {}, {
       plans, persistence: null, health: { has: async () => false },
       search: async () => { searches++; return [{ title: 'Film.1080p.SDR' }]; },
       load: async () => nzb('mkv'), check: async () => Buffer.from('video'),
@@ -891,6 +872,24 @@ test('an archive article missing during preflight never triggers a full download
   assert.equal(downloads, 0, 'downloading cannot restore a missing article');
   assert.equal(playback.status, 'error');
   assert.match(playback.message, /missing/);
+});
+
+test('a manual selection does not become the next automatic selection', async () => {
+  const manualRelease = { title: 'Slow.Horses.S01E02.720p.Manual' };
+  const automaticRelease = { title: 'Slow.Horses.S01E02.1080p.Automatic' };
+  const manual = { ...job(), manualRelease }, automatic = job();
+  const deps = {
+    plans: createPlaybackPlanCache(),
+    search: async () => [automaticRelease],
+    load: async () => nzb('mp4'), check: async () => Buffer.from('video'),
+    health: { has: async () => false }
+  };
+  await preparePlayback(manual, {}, deps);
+  assert.equal(manual.release, manualRelease.title);
+  assert.equal(manual.releaseSelection.source, 'manual');
+  await preparePlayback(automatic, {}, deps);
+  assert.equal(automatic.release, automaticRelease.title);
+  assert.equal(automatic.releaseSelection.source, 'search');
 });
 
 test('an explicitly chosen archive downloads after its progressive opening fails', async () => {

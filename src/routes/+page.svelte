@@ -20,9 +20,21 @@
   let discoveryRequest;
   let library = $state([]);
   let continueWatching = $state([]);
-  let visibleShelves = $derived(continueWatching.length ? [{ id: 'continue-watching', title: 'Continue watching', items: continueWatching }, ...shelves] : shelves);
+  let nextEpisodes = $state([]);
+  let nextEpisodesRequest;
+  let continueShelf = $derived([...continueWatching, ...nextEpisodes]);
+  let visibleShelves = $derived(continueShelf.length ? [{ id: 'continue-watching', title: 'Continue watching', items: continueShelf }, ...shelves] : shelves);
 
-  onMount(() => { void loadState(); });
+  $effect(() => {
+    if (!continueShelf.length || catalogueLoading) return;
+    const row = document.getElementById('shelf-row-continue-watching');
+    if (row) updateShelfPosition('continue-watching', row);
+  });
+
+  onMount(() => {
+    void loadState();
+    return () => nextEpisodesRequest?.abort();
+  });
 
   $effect(() => {
     const requestedQuery = page.url.searchParams.get('q')?.trim() || '';
@@ -41,6 +53,7 @@
     try {
       let state = await api.get('/api/state');
       library = state.library; continueWatching = state.continueWatching;
+      void refreshNextEpisodes(state.progress);
       for (const item of continueWatching.filter(entry => entry.type === 'movie' && !entry.duration)) {
         const duration = (await api.get(`/api/catalog/movies/${item.id}/runtime`)).duration;
         if (!duration) continue;
@@ -118,14 +131,31 @@
     library = state.library; continueWatching = state.continueWatching;
   }
 
+  async function refreshNextEpisodes(progress) {
+    nextEpisodesRequest?.abort();
+    if (!progress?.some(entry => entry.watched && entry.media.type === 'tv')) { nextEpisodes = []; return; }
+    const controller = nextEpisodesRequest = new AbortController();
+    try {
+      const { items } = await api.get('/api/state/next-episodes', { signal: controller.signal });
+      if (!controller.signal.aborted) nextEpisodes = items;
+    } catch {
+      // Resumes do not depend on catalogue availability.
+    }
+  }
+
   async function setWatched(item) {
     const state = await api.put('/api/state/progress', { media: item, watched: true });
     library = state.library; continueWatching = state.continueWatching;
+    if (item.type === 'tv') {
+      nextEpisodes = nextEpisodes.filter(next => next.id !== item.id);
+      void refreshNextEpisodes(state.progress);
+    }
   }
 
   async function clearProgress(item) {
     const state = await api.put('/api/state/progress', { media: item, watched: false, reset: true });
     library = state.library; continueWatching = state.continueWatching;
+    if (item.type === 'tv') void refreshNextEpisodes(state.progress);
   }
 
   function updateShelfPosition(id, element) {
@@ -192,7 +222,7 @@
               class="shelf-scroll grid snap-x snap-mandatory auto-cols-[8.75rem] grid-flow-col gap-4 overflow-x-auto pb-3 sm:auto-cols-[10.5rem] sm:gap-5 md:auto-cols-[calc((100%_-_6.25rem)/6)] md:snap-none"
               onscroll={(event) => updateShelfPosition(shelf.id, event.currentTarget)}
             >
-              {#each shelf.items as item (`${item.type}:${item.id}:${item.season || ''}:${item.episode || ''}`)}<MediaCard item={item} href={watchHref(item)} inLibrary={inLibrary(item)} onLibraryChange={setLibrary} onWatched={shelf.id === 'continue-watching' ? setWatched : undefined} onClearProgress={shelf.id === 'continue-watching' ? clearProgress : undefined} />{/each}
+              {#each shelf.items as item (`${item.type}:${item.id}:${item.season || ''}:${item.episode || ''}`)}<MediaCard item={item} href={watchHref(item)} inLibrary={inLibrary(item)} onLibraryChange={setLibrary} onWatched={shelf.id === 'continue-watching' ? setWatched : undefined} onClearProgress={shelf.id === 'continue-watching' && !item.nextEpisode ? clearProgress : undefined} />{/each}
             </div>
             <button
               class="absolute inset-y-0 right-0 z-10 hidden w-11 place-items-center bg-gradient-to-l from-base-200 via-base-200/90 to-transparent text-base-content transition hover:text-primary disabled:pointer-events-none disabled:opacity-0 md:grid"

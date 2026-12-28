@@ -10,7 +10,7 @@ for (const cached of [false, true]) {
     const plan = { release: releases[0].title, releaseKey: 'saved', file, strategy: 'remux', prefetchedSegments: new Map() };
     let searches = 0, probes = 0, deleted = 0, rejected = 0;
     const job = { id: `capacity-${cached}`, media, events: [], status: 'selecting' };
-    await preparePlayback(job, { usenetHost: 'provider', playbackQuality: 'quality' }, {
+    await preparePlayback(job, { usenetHost: 'provider' }, {
       search: async () => { searches++; return releases; },
       load: async () => '<nzb><file subject="film.mkv"><segments><segment number="1">article</segment></segments></file></nzb>',
       check: async () => Buffer.from('header'),

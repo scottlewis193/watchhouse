@@ -23,7 +23,7 @@ function recoveryState(retries = 0) {
     playbackRecovery: null, playbackNeedsAction: false, playbackSettled: true, pendingBufferedRecovery: null, preparedSession: null, playbackSessionUrl: null, excludeSessionUrl: undefined,
     connectionLost: false, interruptedWhileOffline: false,
     continuePlaybackOnReady: false, playing: true, resumeStarting: false, streamRestarting: false,
-    streamStart: 128, resumeStreamOffset: 128, recoveryPosition: 0, resumePlayback: false,
+    streamStart: 128, streamAttempt: 0, automaticPlaybackAttempt: null, resumeStreamOffset: 128, recoveryPosition: 0, resumePlayback: false,
     restoredMediaKey: 'episode', currentPlaybackRequestToken: 1,
     interruptionTimer: null, startupStableTimer: null, diagnosticPollTimer: null, fallbackPending: false,
     sourceDuration: 1400, clearTimeout() {}, setTimeout() { return 1; },

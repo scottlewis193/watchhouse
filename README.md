@@ -4,7 +4,8 @@
 
 Home includes movies released from January 1 through today in the current UTC
 year. Discovery shelves load additional TMDB pages as you approach their right
-edge, with retry controls on failures; Continue watching remains your saved list.
+edge, with retry controls on failures. Continue watching keeps unfinished titles
+and shows the next available episode for recently watched series.
 
 Browsing and hovering over titles do not search the indexer. With **Auto-play
 next episode** enabled, Watchhouse starts preparing only the next episode in
@@ -14,6 +15,11 @@ Usenet preparation yields to the current stream when its buffer runs low.
 Cancelling Up Next or leaving the player stops unused preparation. If preparation
 has not finished, the handoff continues the same job rather than starting over.
 With autoplay off or manual release selection enabled, playback stays on demand.
+
+Watchhouse ranks Usenet and torrent releases automatically, favouring compatible
+video that can start sooner while keeping other suitable releases as fallbacks.
+There are no quality presets or resolution limits to configure. In Settings,
+enable **Choose releases manually** to see ranked results and pick a release yourself.
 
 Usenet and torrent release selections, plus validated media metadata, survive
 restarts without age or record-count eviction. They remain until the user clears
@@ -26,14 +32,16 @@ not a guarantee that articles or peers will remain available. Saved torrent
 metadata can contain private tracker URLs and is written with owner-only access.
 
 Release identity is checked against the leading movie/series title, including
-catalogue aliases, before quality ranking. Episode names and uploader-group names
+catalogue aliases, before ranking. Episode names and uploader-group names
 cannot satisfy a title match; sequels and labelled bonus features are excluded
 when requesting the main film. Bracketed uploader prefixes, punctuation, numeric
 titles and standard edition labels remain supported.
 Usenet movie search combines results from queries with and without the release
 year so an incomplete indexer response does not hide matching releases.
-Selections cached before these identity checks are reselected once on upgrade.
-Their records and completed offline downloads are not deleted.
+
+On upgrade, automatic choices cached under the old ranking are reselected the
+next time those titles play. Older records and completed offline downloads are
+not deleted.
 
 ### Local torrent fallback
 
@@ -77,11 +85,9 @@ Successful checks retain their playable segments as the initial buffer.
 This rejects observed stalls, but cannot
 guarantee that peer speeds will remain sufficient throughout playback.
 
-Advertised seeders rank torrents within compatible quality tiers before file
-size, so tiny unavailable swarms do not consume the deadline ahead of healthier
-releases. **Start fastest** with **Auto resolution** prefers smaller files when
-seed counts tie. Explicit resolution and quality preferences retain their
-priority; advertised availability never substitutes for the live playback check.
+Among equally preferred torrents, Watchhouse tries releases with more advertised
+seeders first. Advertised availability never substitutes for the live playback
+check.
 Repeated episode tags in a folder and filename are accepted when they all
 identify the requested episode; conflicting episodes and multi-episode files
 remain rejected.
@@ -369,6 +375,14 @@ at the 10-second target, and a terminal `playing`, `failed`, or `cancelled` outc
 Ten seconds is a measured target, not a guaranteed startup time. The same attempt
 is updated when a job attaches, including server-owned identity, recent events,
 and release-selection evidence; late uploads cannot undo a terminal outcome.
+
+If the browser blocks playback with sound after Play, Watchhouse tries starting
+muted and shows **Enable sound** in the player. If the browser blocks muted
+playback too, **Start watching** remains available.
+
+Validated Usenet streams can start while their source is saved for future
+playback. The server logs the duration of that background save under
+`usenet-plan-saved` or `usenet-plan-save-failed`.
 
 With **Playback diagnostics** enabled, browser buffering lasting at least three
 seconds is saved automatically to `data/playback-diagnostics.json`. Reports include

@@ -40,8 +40,9 @@ test('bounded eviction and clearing remove stale provider knowledge', () => {
 });
 
 test('playback prefers a recently available equivalent but still performs live BODY and playback checks', async () => {
-  const hints = createReleaseHints(), candidates = ['Unknown', 'Available'].map(name => release(`Film.2024.1080p.H264.${name}`));
-  hints.forProvider(provider).record(releaseIdentity(candidates[1]), { available: true });
+  const hints = createReleaseHints(), candidates = ['BluRay.Unknown', 'BluRay.Available', 'WEBRip.Fastest'].map(name => release(`Film.2024.1080p.H264.${name}`));
+  hints.forProvider(provider).record(releaseIdentity(candidates[1]), { available: true, elapsedMs: 100 });
+  hints.forProvider(provider).record(releaseIdentity(candidates[2]), { available: true, elapsedMs: 1 });
   const bodyChecks = [], playbackChecks = [], job = { media: { type: 'movie', id: 1, title: 'Film', year: '2024' }, events: [] };
   await preparePlayback(job, provider, {
     hints, search: async () => candidates,
