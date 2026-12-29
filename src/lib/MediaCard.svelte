@@ -1,6 +1,9 @@
 <script>
   let { item, href, inLibrary = false, onLibraryChange, onWatched, onClearProgress, downloaded = false, disabled = false } = $props();
   const episodeCard = $derived(!item.nextEpisode && item.episodeTitle);
+  const detail = $derived(item.nextEpisode
+    ? item.episodeTitle || `S${item.season} E${item.episode}`
+    : episodeCard ? `${item.title} · S${item.season} E${item.episode}` : item.year || (item.type === 'tv' ? 'Series' : 'Film'));
   const label = $derived(item.nextEpisode
     ? `next episode of ${item.title}, season ${item.season}, episode ${item.episode}${item.episodeTitle ? `: ${item.episodeTitle}` : ''}`
     : item.episodeTitle ? `${item.title}, season ${item.season}, episode ${item.episode}: ${item.episodeTitle}` : `${item.title}${item.year ? `, ${item.year}` : ''}`);
@@ -48,7 +51,7 @@
   <a class="media-card-link block focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-primary" href={disabled ? undefined : href} aria-label={`View details for ${label}`} aria-disabled={disabled} onclick={(event) => { if (disabled) event.preventDefault(); }}>
     <span class="media-card-meta block">
       <span class="media-card-title block truncate">{episodeCard ? item.episodeTitle : item.title}</span>
-      <span class="media-card-detail block truncate">{episodeCard ? `${item.title} · S${item.season} E${item.episode}` : item.year || (item.type === 'tv' ? 'Series' : 'Film')}</span>
+      <span class="media-card-detail block truncate">{detail}</span>
     </span>
   </a>
   {#if onLibraryChange}
