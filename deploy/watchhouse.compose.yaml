@@ -37,8 +37,6 @@ services:
       gluetun:
         condition: service_healthy
         restart: true
-    devices:
-      - /dev/dri:/dev/dri
     environment:
       NODE_ENV: production
       HOST: 0.0.0.0
